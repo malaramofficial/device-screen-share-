@@ -7,8 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# contents: write is needed only so the publish step below can create/update
+# the rolling "latest-apk" GitHub Release on pushes to main.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-build-${{ github.ref }}
@@ -68,6 +70,32 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # Publish a phone-tap-able APK at a predictable, never-changing link:
+      # https://github.com/malaramofficial/device-screen-share-/releases/download/latest-apk/termuxcast.apk
+      # Rolling release: same tag "latest-apk" and same asset name every
+      # time; --clobber replaces the previous APK in place. Only on push
+      # to main — never on pull requests or manual dispatch runs.
+      # NOTE: the debug keystore above is created fresh on every CI run, so
+      # each APK has a different signing key and Android will refuse to
+      # install it over the old app. Uninstall the old app first (README).
+      - name: Publish APK to latest-apk release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          apk="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
+          cp "$apk" termuxcast.apk
+          notes="Latest TermuxCast debug APK from main (${GITHUB_SHA}). Download termuxcast.apk, uninstall the old TermuxCast app first (signing key changes every CI build), then install and re-grant Accessibility + screen-capture permission."
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk termuxcast.apk --clobber
+            gh release edit latest-apk --title "TermuxCast latest APK" --notes "$notes"
+          else
+            gh release create latest-apk termuxcast.apk \
+              --title "TermuxCast latest APK" \
+              --notes "$notes"
+          fi
 
       - name: Upload test and lint reports
         if: always()
