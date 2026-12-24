@@ -365,7 +365,7 @@
 
     let deviceWidth = 1080;
     let deviceHeight = 2400;
-    let hasFirstFrame = false;
+    let hasFirstFrame = false; let lastFrameAt = Date.now(); setInterval(() => { if (Date.now() - lastFrameAt > 5000) { lastFrameAt = Date.now(); if (socket.connected) { socket.emit("request_stream"); } else { socket.connect(); } } }, 2000);
     let pointerStart = null;
     const frameImg = new Image();
 
