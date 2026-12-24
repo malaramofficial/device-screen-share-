@@ -18,9 +18,11 @@ except ImportError:
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "termux-cast-local-secret")
-
-# Threading mode + simple-websocket works reliably in Termux without C-extension build issues
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+# Threading mode + simple-websocket works reliably in Termux without C-extension build issues.
+# Explicit ping settings keep idle connections alive through NAT / Wi-Fi power saving
+# and detect dead viewers within ~40s instead of hanging on a stale socket.
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading",
+                    ping_interval=10, ping_timeout=30)
 
 # Thread pool for non-blocking ADB input commands (tap, swipe, keyevent)
 input_executor = ThreadPoolExecutor(max_workers=4)
@@ -35,179 +37,204 @@ KEYCODE_MAP = {
     "enter": 66,        # KEYCODE_ENTER
 }
 
-QUALITY_PRESETS = {
-    "fast": {"scale": 0.45, "jpeg_quality": 48, "interval": 0.06},
-    "balanced": {"scale": 0.60, "jpeg_quality": 65, "interval": 0.08},
-    "sharp": {"scale": 0.85, "jpeg_quality": 82, "interval": 0.12},
+# Stream presets: scale relative to native resolution, JPEG quality, target interval (s)
+# Balanced is deliberately lighter (0.50 / q55): screencap+encode is the bottleneck,
+# so fewer pixels per frame is what actually raises FPS in Termux.
+PRESETS = {
+    "fast":     {"scale": 0.40, "quality": 45, "interval": 0.04},
+    "balanced": {"scale": 0.50, "quality": 55, "interval": 0.05},
+    "sharp":    {"scale": 0.75, "quality": 75, "interval": 0.08},
 }
 
 state_lock = threading.Lock()
-connected_clients = 0
+state = {
+    "preset": "balanced",
+    "connected_clients": 0,
+    "adb_serial": None,
+    "last_adb_target": os.environ.get("ADB_TARGET", "127.0.0.1:5555"),
+    "screen_width": 1080,
+    "screen_height": 2400,
+    "last_frame_at": 0.0,
+    "frames_sent": 0,
+}
+
 stream_thread = None
+stream_lock = threading.Lock()
+# Kept for compatibility, but the loop no longer depends on it alone (see stream_loop):
+# a reconnect that raced with a disconnect could leave it set and kill the stream for good.
 stream_stop_event = threading.Event()
-device_size = [1080, 2400]  # Updated dynamically via `adb shell wm size` & frame dimensions
-current_preset = "balanced"
-adb_serial = os.environ.get("ADB_SERIAL", "").strip() or None
 
 
-def get_adb_base_cmd():
-    """Return base adb command targeting configured serial if present."""
-    if adb_serial:
-        return ["adb", "-s", adb_serial]
-    return ["adb"]
+def run_adb(args, timeout=8):
+    return subprocess.run(["adb"] + args, capture_output=True, text=True, timeout=timeout)
+
+
+def parse_devices(output):
+    devices = []
+    for line in output.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
 
 
 def get_connected_serial():
-    """Find the first active ADB device serial if none is pinned."""
-    global adb_serial
     try:
-        res = subprocess.run(
-            ["adb", "devices"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        lines = [line.strip() for line in res.stdout.splitlines()[1:] if line.strip()]
-        devices = [line.split()[0] for line in lines if "\tdevice" in line or " device" in line]
-        if devices:
-            if adb_serial not in devices:
-                adb_serial = devices[0]
-            return adb_serial
-        return None
-    except Exception:
-        return None
-
-
-def refresh_device_resolution():
-    """Query physical screen resolution using `adb shell wm size`."""
-    try:
-        cmd = get_adb_base_cmd() + ["shell", "wm", "size"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
-        # Prefer Override size if set, otherwise Physical size
-        matches = re.findall(r"(\d+)x(\d+)", res.stdout)
-        if matches:
-            w, h = int(matches[-1][0]), int(matches[-1][1])
-            with state_lock:
-                device_size[0] = w
-                device_size[1] = h
-            return w, h
+        result = run_adb(["devices"], timeout=5)
+        devices = parse_devices(result.stdout)
+        for serial, status in devices:
+            if status == "device":
+                with state_lock:
+                    state["adb_serial"] = serial
+                    if ":" in serial:
+                        state["last_adb_target"] = serial
+                return serial
     except Exception:
         pass
     with state_lock:
-        return device_size[0], device_size[1]
+        state["adb_serial"] = None
+    return None
 
 
-def capture_screen_frame():
-    """Capture screen via `adb exec-out screencap -p` and optionally compress to JPEG."""
-    cmd = get_adb_base_cmd() + ["exec-out", "screencap", "-p"]
-    proc = subprocess.run(cmd, capture_output=True, timeout=5)
-    if proc.returncode != 0 or not proc.stdout:
-        err = proc.stderr.decode("utf-8", errors="ignore").strip()
-        raise RuntimeError(err or "ADB screencap returned empty output")
-
-    raw_png = proc.stdout
-    with state_lock:
-        preset = QUALITY_PRESETS.get(current_preset, QUALITY_PRESETS["balanced"])
-
-    if HAS_PILLOW:
-        img = Image.open(io.BytesIO(raw_png))
-        orig_w, orig_h = img.size
-        with state_lock:
-            device_size[0] = orig_w
-            device_size[1] = orig_h
-
-        scale = preset["scale"]
-        if scale < 0.99:
-            new_w = max(1, int(orig_w * scale))
-            new_h = max(1, int(orig_h * scale))
-            img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=preset["jpeg_quality"], optimize=True)
-        payload = buf.getvalue()
-        mime = "image/jpeg"
-        return payload, mime, orig_w, orig_h
-
-    # Fallback without Pillow: send raw PNG bytes
-    with state_lock:
-        orig_w, orig_h = device_size[0], device_size[1]
-    return raw_png, "image/png", orig_w, orig_h
-
-
-def run_adb_shell(*args):
-    """Execute an ADB shell command safely in background."""
+def refresh_screen_size(serial):
     try:
-        cmd = get_adb_base_cmd() + ["shell", *args]
-        subprocess.run(cmd, capture_output=True, timeout=4)
-    except Exception as exc:
-        print(f"[ADB input error] {' '.join(args)} -> {exc}")
+        result = run_adb(["-s", serial, "shell", "wm", "size"], timeout=5)
+        match = re.search(r"(\d+)x(\d+)", result.stdout)
+        if match:
+            with state_lock:
+                state["screen_width"] = int(match.group(1))
+                state["screen_height"] = int(match.group(2))
+    except Exception:
+        pass
+
+
+def adb_reconnect(attempt):
+    """Best-effort ADB reconnect to the last known target. Returns serial or None."""
+    with state_lock:
+        target = state["last_adb_target"] or "127.0.0.1:5555"
+    try:
+        # After a few failures the adb daemon itself may be wedged; restart it once.
+        if attempt == 4:
+            run_adb(["kill-server"], timeout=5)
+            run_adb(["start-server"], timeout=10)
+        run_adb(["connect", target], timeout=8)
+    except Exception:
+        pass
+    return get_connected_serial()
+
+
+def capture_screen_frame(serial, preset_name):
+    preset = PRESETS.get(preset_name, PRESETS["balanced"])
+    result = subprocess.run(
+        ["adb", "-s", serial, "exec-out", "screencap", "-p"],
+        capture_output=True,
+        timeout=5,
+    )
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError("screencap failed")
+
+    png_bytes = result.stdout
+    if not HAS_PILLOW:
+        return base64.b64encode(png_bytes).decode("ascii"), "png", len(png_bytes)
+
+    image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    width, height = image.size
+    with state_lock:
+        state["screen_width"] = width
+        state["screen_height"] = height
+
+    scale = preset["scale"]
+    if scale < 1.0:
+        new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+        image = image.resize(new_size, Image.BILINEAR)
+
+    buffer = io.BytesIO()
+    # optimize=True costs a lot of CPU in Termux for a tiny size saving; never use it here.
+    image.save(buffer, format="JPEG", quality=preset["quality"], optimize=False)
+    jpeg_bytes = buffer.getvalue()
+    return base64.b64encode(jpeg_bytes).decode("ascii"), "jpeg", len(jpeg_bytes)
+
+
+def run_adb_shell(serial, command):
+    try:
+        subprocess.run(
+            ["adb", "-s", serial, "shell"] + command,
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
 
 
 def stream_loop():
-    """Continuously capture frames and broadcast over Socket.IO while clients are connected."""
-    print("[Stream] Background capture loop started")
-    refresh_device_resolution()
-    last_ts = time.perf_counter()
-    fps_ema = 0.0
-
-    while not stream_stop_event.is_set():
+    # Latest-frame dropping / backpressure: capture is serial and each frame is
+    # emitted synchronously, and we never build a queue of stale frames. If a
+    # capture+emit cycle overruns the preset interval we simply skip the sleep
+    # and capture a fresh frame, so a slow viewer sees fewer, current frames
+    # instead of an ever-growing backlog. (True per-client ack-based dropping
+    # would need a viewer ack event; this keeps the wire format unchanged.)
+    failures = 0
+    while True:
         with state_lock:
-            active = connected_clients > 0
-            interval = QUALITY_PRESETS.get(current_preset, QUALITY_PRESETS["balanced"])["interval"]
-
-        if not active:
+            clients = state["connected_clients"]
+            preset_name = state["preset"]
+        # The loop's source of truth is the client count, not the stop event:
+        # a viewer that reconnects during a disconnect can no longer leave a
+        # stale stop flag set and permanently kill the stream.
+        if clients <= 0:
             break
 
-        frame_start = time.perf_counter()
+        started = time.monotonic()
         try:
-            frame_bytes, mime, dev_w, dev_h = capture_screen_frame()
-            now = time.perf_counter()
-            dt = max(0.001, now - last_ts)
-            last_ts = now
-            instant_fps = 1.0 / dt
-            fps_ema = instant_fps if fps_ema == 0.0 else (fps_ema * 0.7 + instant_fps * 0.3)
-
-            b64_data = base64.b64encode(frame_bytes).decode("ascii")
-            socketio.emit(
-                "screen_frame",
-                {
-                    "image": b64_data,
-                    "mime": mime,
-                    "width": dev_w,
-                    "height": dev_h,
-                    "fps": round(fps_ema, 1),
-                    "kb": round(len(frame_bytes) / 1024.0, 1),
-                },
-            )
-        except Exception as exc:
             serial = get_connected_serial()
-            socketio.emit(
-                "adb_status",
-                {
-                    "connected": serial is not None,
-                    "serial": serial,
-                    "error": str(exc),
-                },
-            )
-            socketio.sleep(1.0)
-            continue
-
-        elapsed = time.perf_counter() - frame_start
-        sleep_time = max(0.01, interval - elapsed)
-        socketio.sleep(sleep_time)
-
-    print("[Stream] Background capture loop stopped")
+            if not serial:
+                raise RuntimeError("no adb device")
+            frame_b64, fmt, size = capture_screen_frame(serial, preset_name)
+            failures = 0
+            with state_lock:
+                width = state["screen_width"]
+                height = state["screen_height"]
+                state["last_frame_at"] = time.time()
+                state["frames_sent"] += 1
+            socketio.emit("screen_frame", {
+                "image": frame_b64,
+                "format": fmt,
+                "width": width,
+                "height": height,
+                "size": size,
+                "timestamp": time.time(),
+            })
+            interval = PRESETS.get(preset_name, PRESETS["balanced"])["interval"]
+            elapsed = time.monotonic() - started
+            if elapsed < interval:
+                socketio.sleep(interval - elapsed)
+            # else: overran the interval - drop the stale slot, capture fresh now.
+        except Exception as exc:
+            failures += 1
+            # ADB auto-reconnect with exponential backoff (0.5s -> 5s cap) to the
+            # last known target, instead of retrying screencap forever offline.
+            serial = adb_reconnect(failures)
+            socketio.emit("adb_status", {
+                "connected": bool(serial),
+                "serial": serial,
+                "message": ("ADB reconnected" if serial else
+                            "ADB offline - auto-reconnecting (attempt %d): %s" % (failures, exc)),
+            })
+            socketio.sleep(min(5.0, 0.5 * (2 ** min(failures, 4))))
 
 
 def ensure_stream_running():
     global stream_thread
-    with state_lock:
+    with stream_lock:
+        # Always clear any stale stop flag, even if the old thread is still
+        # alive - that race was what left the stream dead after a reconnect.
+        stream_stop_event.clear()
         if stream_thread is None or not stream_thread.is_alive():
-            stream_stop_event.clear()
-            stream_thread = socketio.start_background_task(stream_loop)
+            stream_thread = threading.Thread(target=stream_loop, daemon=True)
+            stream_thread.start()
 
 
 @app.route("/")
@@ -218,165 +245,159 @@ def index():
 @app.route("/api/status")
 def api_status():
     serial = get_connected_serial()
-    w, h = refresh_device_resolution() if serial else tuple(device_size)
-    return jsonify(
-        {
-            "adb_connected": serial is not None,
-            "serial": serial,
-            "width": w,
-            "height": h,
-            "pillow_enabled": HAS_PILLOW,
-            "clients": connected_clients,
-            "preset": current_preset,
-        }
-    )
+    with state_lock:
+        return jsonify({
+            "adb_connected": bool(serial),
+            "adb_serial": serial,
+            "preset": state["preset"],
+            "screen_width": state["screen_width"],
+            "screen_height": state["screen_height"],
+            "connected_clients": state["connected_clients"],
+            "last_frame_at": state["last_frame_at"],
+            "frames_sent": state["frames_sent"],
+            "pillow": HAS_PILLOW,
+        })
 
 
 @socketio.on("connect")
 def handle_connect():
-    global connected_clients
     with state_lock:
-        connected_clients += 1
-        count = connected_clients
+        state["connected_clients"] += 1
+        preset_name = state["preset"]
     serial = get_connected_serial()
-    w, h = refresh_device_resolution() if serial else tuple(device_size)
-    emit(
-        "adb_status",
-        {
-            "connected": serial is not None,
-            "serial": serial,
-            "width": w,
-            "height": h,
-            "preset": current_preset,
-            "clients": count,
-        },
-    )
+    if serial:
+        refresh_screen_size(serial)
+    emit("status", {
+        "preset": preset_name,
+        "adb_connected": bool(serial),
+        "adb_serial": serial,
+    })
+    # Deterministic (re)start on every connect; safe if already running.
     ensure_stream_running()
 
 
 @socketio.on("disconnect")
 def handle_disconnect():
-    global connected_clients
     with state_lock:
-        connected_clients = max(0, connected_clients - 1)
-        if connected_clients == 0:
-            stream_stop_event.set()
+        state["connected_clients"] = max(0, state["connected_clients"] - 1)
+        clients = state["connected_clients"]
+    if clients == 0:
+        # Hint only: stream_loop also checks the client count each iteration,
+        # and ensure_stream_running() clears this on the next connect.
+        stream_stop_event.set()
+
+
+@socketio.on("set_preset")
+def handle_set_preset(data):
+    preset_name = (data or {}).get("preset", "balanced")
+    if preset_name in PRESETS:
+        with state_lock:
+            state["preset"] = preset_name
+        emit("status", {"preset": preset_name})
+
+
+@socketio.on("request_stream")
+def handle_request_stream():
+    """Viewer watchdog asks for the stream (again) if frames stop arriving."""
+    with state_lock:
+        if state["connected_clients"] <= 0:
+            state["connected_clients"] = 1
+    ensure_stream_running()
+    serial = get_connected_serial()
+    emit("adb_status", {
+        "connected": bool(serial),
+        "serial": serial,
+        "message": "Stream requested" if serial else "ADB offline - auto-reconnecting",
+    })
+
+
+def _serial_or_none():
+    with state_lock:
+        return state["adb_serial"]
 
 
 @socketio.on("tap")
 def handle_tap(data):
-    with state_lock:
-        dev_w, dev_h = device_size
-
-    try:
-        x = int(round(float(data.get("x", 0))))
-        y = int(round(float(data.get("y", 0))))
-    except (TypeError, ValueError):
+    serial = _serial_or_none() or get_connected_serial()
+    if not serial or not data:
         return
-
-    x = max(0, min(dev_w - 1, x))
-    y = max(0, min(dev_h - 1, y))
-    input_executor.submit(run_adb_shell, "input", "tap", str(x), str(y))
+    x = int(data.get("x", 0))
+    y = int(data.get("y", 0))
+    input_executor.submit(run_adb_shell, serial, ["input", "tap", str(x), str(y)])
 
 
 @socketio.on("swipe")
 def handle_swipe(data):
-    with state_lock:
-        dev_w, dev_h = device_size
-
-    try:
-        x1 = int(round(float(data.get("x1", 0))))
-        y1 = int(round(float(data.get("y1", 0))))
-        x2 = int(round(float(data.get("x2", 0))))
-        y2 = int(round(float(data.get("y2", 0))))
-        duration = int(data.get("duration_ms", 220))
-    except (TypeError, ValueError):
+    serial = _serial_or_none() or get_connected_serial()
+    if not serial or not data:
         return
-
-    x1 = max(0, min(dev_w - 1, x1))
-    y1 = max(0, min(dev_h - 1, y1))
-    x2 = max(0, min(dev_w - 1, x2))
-    y2 = max(0, min(dev_h - 1, y2))
-    duration = max(50, min(2000, duration))
-
+    x1 = int(data.get("x1", 0))
+    y1 = int(data.get("y1", 0))
+    x2 = int(data.get("x2", 0))
+    y2 = int(data.get("y2", 0))
+    duration = int(data.get("duration", 300))
     input_executor.submit(
-        run_adb_shell,
-        "input",
-        "swipe",
-        str(x1),
-        str(y1),
-        str(x2),
-        str(y2),
-        str(duration),
+        run_adb_shell, serial,
+        ["input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration)],
     )
 
 
 @socketio.on("keyevent")
 def handle_keyevent(data):
-    action = str(data.get("action", "")).lower().strip()
-    keycode = KEYCODE_MAP.get(action)
-    if keycode is None:
+    serial = _serial_or_none() or get_connected_serial()
+    if not serial or not data:
         return
-    input_executor.submit(run_adb_shell, "input", "keyevent", str(keycode))
+    key = data.get("key")
+    code = KEYCODE_MAP.get(key)
+    if code is None:
+        try:
+            code = int(key)
+        except (TypeError, ValueError):
+            return
+    input_executor.submit(run_adb_shell, serial, ["input", "keyevent", str(code)])
 
 
 @socketio.on("send_text")
 def handle_send_text(data):
+    serial = _serial_or_none() or get_connected_serial()
+    if not serial or not data:
+        return
     text = str(data.get("text", ""))
     if not text:
         return
-    # Escape spaces and shell characters for `adb shell input text`
-    escaped = (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace(" ", "%s")
-        .replace("'", "\\'")
-        .replace("&", "\\&")
-        .replace("<", "\\<")
-        .replace(">", "\\>")
-        .replace("|", "\\|")
-        .replace(";", "\\;")
-    )
-    input_executor.submit(run_adb_shell, "input", "text", escaped)
-
-
-@socketio.on("stream_config")
-def handle_stream_config(data):
-    global current_preset
-    preset = str(data.get("preset", "balanced")).lower()
-    if preset in QUALITY_PRESETS:
-        with state_lock:
-            current_preset = preset
-        emit("adb_status", {"preset": current_preset}, broadcast=True)
+    # adb input text uses %s for spaces and does not handle most punctuation well
+    safe_text = text.replace(" ", "%s")
+    safe_text = re.sub(r"[^A-Za-z0-9%._@+\-]", "", safe_text)
+    if safe_text:
+        input_executor.submit(run_adb_shell, serial, ["input", "text", safe_text])
 
 
 @socketio.on("adb_connect")
 def handle_adb_connect(data):
-    global adb_serial
-    target = str(data.get("target", "")).strip()
-    if not target:
+    target = (data or {}).get("target", "127.0.0.1:5555").strip()
+    if not re.match(r"^[A-Za-z0-9._-]+:\d+$", target):
+        emit("adb_status", {"connected": False, "message": "Invalid target. Use ip:port"})
         return
+    with state_lock:
+        state["last_adb_target"] = target
     try:
-        res = subprocess.run(["adb", "connect", target], capture_output=True, text=True, timeout=6)
-        output = (res.stdout + " " + res.stderr).strip()
-        serial = get_connected_serial()
-        if serial:
-            refresh_device_resolution()
-        emit(
-            "adb_status",
-            {
-                "connected": serial is not None,
-                "serial": serial,
-                "message": output,
-            },
-        )
+        result = run_adb(["connect", target], timeout=10)
+        output = (result.stdout + result.stderr).strip()
     except Exception as exc:
-        emit("adb_status", {"connected": False, "error": str(exc)})
+        output = str(exc)
+    serial = get_connected_serial()
+    if serial:
+        refresh_screen_size(serial)
+        ensure_stream_running()
+    emit("adb_status", {
+        "connected": bool(serial),
+        "serial": serial,
+        "message": output or ("Connected" if serial else "Connection failed"),
+    })
 
 
 if __name__ == "__main__":
-    host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "5000"))
-    print(f"Starting TermuxCast server on http://{host}:{port}")
-    print(f"Pillow JPEG compression: {'ENABLED' if HAS_PILLOW else 'DISABLED (raw PNG fallback)'}")
-    socketio.run(app, host=host, port=port, allow_unsafe_werkzeug=True)
+    print("Starting TermuxCast server on 0.0.0.0:%d" % port)
+    print("Pillow JPEG compression:", "ENABLED" if HAS_PILLOW else "DISABLED (install python-pillow)")
+    socketio.run(app, host="0.0.0.0", port=port, allow_unsafe_werkzeug=True)
