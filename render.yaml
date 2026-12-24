@@ -1,10 +1,35 @@
+# Render Blueprint for the live relay.
+#
+# IMPORTANT: the existing `netsetu-relay` service was created manually in the
+# Render dashboard. Editing this file alone does NOT change that service.
+# It only takes effect if the service is synced from this Blueprint
+# (Render dashboard > Blueprints > sync), OR if the same settings are
+# entered by hand in the service's dashboard Settings:
+#   Runtime: Python | Root Directory: (blank / repo root, NOT relay-node)
+#   Build Command:  pip install -r requirements_relay.txt
+#   Start Command:  gunicorn --worker-class gthread --workers 1 --threads 32 --timeout 0 --bind 0.0.0.0:$PORT relay_server:app
+#   Health Check Path: /health
+#   Auto-Deploy: On (deploy on push to main) — check this in the dashboard;
+#   if it is off, every push needs a manual "Deploy latest commit".
+#
+# The live relay is the Python app in relay_server.py (Flask + flask-sock,
+# gunicorn target relay_server:app). The old Node relay in relay-node/ is
+# NOT what runs in production.
+#
+# One worker only: rooms/frames are kept in process memory, so extra
+# workers would split a room across processes. gthread + 32 threads lets
+# that single worker hold many long-lived WebSocket connections.
+# --timeout 0 stops gunicorn killing the worker over long-lived sockets.
+#
+# Free plan honesty: the service sleeps when idle. The first request after
+# a sleep takes roughly a minute to wake it — the first connect can look
+# stuck; wait and retry once before assuming it is broken.
 services:
   - type: web
     name: netsetu-relay
-    runtime: node
+    runtime: python
     plan: free
     region: singapore
-    rootDir: relay-node
-    buildCommand: npm install
-    startCommand: npm start
+    buildCommand: pip install -r requirements_relay.txt
+    startCommand: "gunicorn --worker-class gthread --workers 1 --threads 32 --timeout 0 --bind 0.0.0.0:$PORT relay_server:app"
     healthCheckPath: /health

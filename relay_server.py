@@ -1,7 +1,9 @@
 import json
 import os
+import socket
 import threading
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 
 from flask import Flask, jsonify, render_template_string
 from flask_sock import Sock
@@ -10,10 +12,248 @@ app = Flask(__name__)
 sock = Sock(app)
 
 rooms_lock = threading.Lock()
-host_sockets = {}                  # room_id -> ws
-viewer_sockets = defaultdict(set)  # room_id -> set(ws)
+host_conns = {}                    # room_id -> _HostConn (current host only)
+viewer_conns = defaultdict(set)    # room_id -> set(_ViewerConn)
 latest_meta = {}                   # room_id -> {"width": int, "height": int}
 latest_frame = {}                  # room_id -> bytes (last JPEG frame)
+# room_id -> {"owner": "muse"|"mala", "since": epoch_ms,
+#             "log": [{"owner": ..., "since": epoch_ms}, ...]} (last ~50)
+control_states = {}
+
+AUDIO_PREFIX = b"TCAU"
+AUDIO_QUEUE_MAX = 8
+CONTROL_LOG_MAX = 50
+BLOCKED_NOTICE_INTERVAL = 1.0  # seconds, per viewer
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def _control_state_locked(room_id):
+    """Return the room's control state dict, creating the default if needed.
+    Caller must hold rooms_lock."""
+    state = control_states.get(room_id)
+    if state is None:
+        state = {"owner": "muse", "since": _now_ms(), "log": []}
+        control_states[room_id] = state
+    return state
+
+
+def _control_msg_locked(room_id):
+    state = _control_state_locked(room_id)
+    return {"type": "control_state", "owner": state["owner"],
+            "since": state["since"]}
+
+
+def _force_close(ws):
+    """Abruptly close a websocket's underlying socket.
+
+    ws.close() sends a close frame with sendall(), which can block on a
+    slow peer and race the connection's sender thread. shutdown() instead
+    unblocks both a stuck send and the receive loop immediately. Used for
+    replaced hosts and already-broken connections, where a polite close
+    frame does not matter."""
+    raw = getattr(ws, "sock", None)
+    if raw is not None:
+        try:
+            raw.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+    else:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+class _ViewerConn:
+    """One viewer connection with its own sender thread.
+
+    The host receive loop only deposits into this object and returns, so a
+    slow/stuck viewer can never block frames or clicks for anyone else.
+    Sending priority: control messages first, then audio (small bounded
+    queue, oldest dropped), then the latest video frame. Frames are never
+    queued: a newer frame overwrites an unsent older one (stale drop).
+    """
+
+    def __init__(self, ws, room_id):
+        self.ws = ws
+        self.room_id = room_id
+        self.cond = threading.Condition()
+        self.control_q = deque()
+        self.audio_q = deque()
+        self.frame = None
+        self.closed = False
+        self.cleaned = False
+        self.last_activity = time.monotonic()
+        self.last_blocked_notice = 0.0
+        self.thread = threading.Thread(
+            target=self._run, name=f"viewer-sender-{room_id}", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def enqueue_control(self, msg):
+        with self.cond:
+            if self.closed:
+                return
+            self.control_q.append(msg)
+            self.cond.notify()
+
+    def enqueue_frame(self, data):
+        with self.cond:
+            if self.closed:
+                return
+            self.frame = data  # overwrite stale unsent frame
+            self.cond.notify()
+
+    def enqueue_audio(self, data):
+        with self.cond:
+            if self.closed:
+                return
+            while len(self.audio_q) >= AUDIO_QUEUE_MAX:
+                self.audio_q.popleft()  # drop oldest, never block
+            self.audio_q.append(data)
+            self.cond.notify()
+
+    def stop(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify()
+
+    def close_socket(self):
+        _force_close(self.ws)
+
+    def _run(self):
+        failed = False
+        while True:
+            with self.cond:
+                while (not self.closed and not self.control_q
+                       and not self.audio_q and self.frame is None):
+                    self.cond.wait()
+                if self.closed:
+                    return
+                if self.control_q:
+                    data = self.control_q.popleft()
+                elif self.audio_q:
+                    data = self.audio_q.popleft()
+                else:
+                    data = self.frame
+                    self.frame = None
+            try:
+                self.ws.send(data)
+            except Exception:
+                failed = True
+                break
+        if failed:
+            # Send failed: clean up this connection only.
+            _cleanup_viewer(self)
+            self.close_socket()
+
+
+class _HostConn:
+    """One host connection. Viewer->host commands and relay->host control
+    messages go through this queue + sender thread, so a slow host socket
+    never blocks a viewer thread. Frames only flow host->viewer, so clicks
+    never queue behind frames."""
+
+    def __init__(self, ws, room_id):
+        self.ws = ws
+        self.room_id = room_id
+        self.cond = threading.Condition()
+        self.control_q = deque()
+        self.closed = False
+        self.last_activity = time.monotonic()
+        self.thread = threading.Thread(
+            target=self._run, name=f"host-sender-{room_id}", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def enqueue_control(self, msg):
+        with self.cond:
+            if self.closed:
+                return
+            self.control_q.append(msg)
+            self.cond.notify()
+
+    def stop(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify()
+
+    def close_socket(self):
+        _force_close(self.ws)
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while not self.closed and not self.control_q:
+                    self.cond.wait()
+                if self.closed:
+                    return
+                data = self.control_q.popleft()
+            try:
+                self.ws.send(data)
+            except Exception:
+                # Unblock the host receive loop; it does the room cleanup
+                # (and only sends host_offline if still the current host).
+                self.close_socket()
+                return
+
+
+def _notify_viewers(room_id, msg):
+    with rooms_lock:
+        viewers = list(viewer_conns[room_id])
+    for v in viewers:
+        v.enqueue_control(msg)
+
+
+def _notify_host(room_id, msg):
+    with rooms_lock:
+        host = host_conns.get(room_id)
+    if host is not None:
+        host.enqueue_control(msg)
+
+
+def _cleanup_viewer(conn):
+    """Remove a viewer once; tell the host the new viewer_count."""
+    with rooms_lock:
+        if conn.cleaned:
+            return
+        conn.cleaned = True
+        viewer_conns[conn.room_id].discard(conn)
+        host = host_conns.get(conn.room_id)
+        count = len(viewer_conns[conn.room_id])
+    conn.stop()
+    if host is not None:
+        host.enqueue_control(
+            json.dumps({"type": "viewer_count", "count": count}))
+
+
+def _set_owner(room_id, owner):
+    """Change (or re-sync) the room owner and broadcast control_state to
+    every viewer and the host. Returns the broadcast message."""
+    with rooms_lock:
+        state = _control_state_locked(room_id)
+        if state["owner"] != owner:
+            state["owner"] = owner
+            state["since"] = _now_ms()
+            state["log"].append({"owner": owner, "since": state["since"]})
+            del state["log"][:-CONTROL_LOG_MAX]
+        msg = json.dumps(_control_msg_locked(room_id))
+        viewers = list(viewer_conns[room_id])
+        host = host_conns.get(room_id)
+    for v in viewers:
+        v.enqueue_control(msg)
+    if host is not None:
+        host.enqueue_control(msg)
+    return msg
 
 
 VIEWER_HTML = """<!DOCTYPE html>
@@ -26,7 +266,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     :root {
       --bg: #0b0f14; --surface: #131a22; --elevated: #1b2430; --border: #283546;
       --text: #eef4f8; --muted: #93a6bb; --accent: #10b981; --accent-soft: rgba(16,185,129,.18);
-      --warn: #f59e0b; --danger: #ef4444;
+      --warn: #f59e0b; --warn-soft: rgba(245,158,11,.18); --danger: #ef4444;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
@@ -43,12 +283,13 @@ VIEWER_HTML = """<!DOCTYPE html>
       background: var(--surface); border: 1px solid var(--border);
       border-radius: 14px; padding: 8px 12px; gap: 8px; flex-shrink: 0;
     }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; min-width: 0; }
+    .brand span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
     .dot.online { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
     .dot.offline { background: var(--danger); }
-    .badges { display: flex; gap: 6px; font-family: monospace; font-size: 11px; color: var(--muted); }
-    .badge { background: var(--elevated); border: 1px solid var(--border); padding: 3px 8px; border-radius: 999px; }
+    .badges { display: flex; gap: 6px; font-family: monospace; font-size: 11px; color: var(--muted); flex-shrink: 0; }
+    .badge { background: var(--elevated); border: 1px solid var(--border); padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
     .stage {
       position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
       background: #06090c; border: 1px solid var(--border); border-radius: 18px; overflow: hidden; padding: 6px;
@@ -58,11 +299,49 @@ VIEWER_HTML = """<!DOCTYPE html>
       border-radius: 10px; touch-action: none; user-select: none; cursor: crosshair;
       box-shadow: 0 12px 32px rgba(0,0,0,.55);
     }
+    /* Last frame stays visible, just dimmed, while offline/reconnecting. */
+    .stage.dimmed #screenCanvas { filter: brightness(.45) saturate(.7); }
     .overlay {
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      text-align: center; padding: 24px; gap: 8px; color: var(--muted); background: rgba(11,15,20,.88);
+      text-align: center; padding: 24px; gap: 8px; color: var(--text);
+      background: rgba(11,15,20,.45); pointer-events: none;
     }
     .overlay.hidden { display: none; }
+    .overlay strong { font-size: 17px; text-shadow: 0 2px 10px rgba(0,0,0,.9); }
+    .overlay span { color: var(--muted); text-shadow: 0 2px 10px rgba(0,0,0,.9); }
+    .control-banner {
+      position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+      max-width: calc(100% - 20px); text-align: center; pointer-events: none;
+      background: rgba(120,72,0,.82); border: 1px solid var(--warn); color: #fff7e6;
+      font-weight: 700; font-size: 15px; padding: 9px 16px; border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(0,0,0,.5); z-index: 3;
+    }
+    .control-banner.hidden, .toast.hidden { display: none; }
+    .control-banner.flash { animation: bannerFlash .45s ease-in-out 2; }
+    @keyframes bannerFlash {
+      0%, 100% { transform: translateX(-50%) scale(1); }
+      50% { transform: translateX(-50%) scale(1.07); background: rgba(180,40,40,.9); border-color: var(--danger); }
+    }
+    .toast {
+      position: absolute; top: 58px; left: 50%; transform: translateX(-50%);
+      max-width: calc(100% - 20px); text-align: center; pointer-events: none;
+      background: rgba(6,80,55,.88); border: 1px solid var(--accent); color: #eafff5;
+      font-weight: 700; font-size: 16px; padding: 10px 18px; border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(0,0,0,.5); z-index: 3;
+    }
+    .control-bar { flex-shrink: 0; }
+    #takeoverBtn {
+      width: 100%; height: 54px; border-radius: 14px; cursor: pointer;
+      background: var(--surface); border: 1px solid var(--border);
+      color: var(--text); font-size: 17px; font-weight: 800;
+    }
+    #takeoverBtn:active { background: var(--accent-soft); border-color: var(--accent); }
+    #takeoverBtn.owner-mala {
+      background: var(--warn-soft); border-color: var(--warn); color: var(--warn);
+    }
+    #takeoverBtn.armed {
+      background: rgba(239,68,68,.2); border-color: var(--danger); color: #fecaca;
+    }
     .nav {
       display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; flex-shrink: 0;
       padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -86,29 +365,37 @@ VIEWER_HTML = """<!DOCTYPE html>
     <header class="topbar">
       <div class="brand"><span id="dot" class="dot"></span><span>TermuxCast Relay ({{ room_id }})</span></div>
       <div class="badges">
+        <span id="stateBadge" class="badge">Connecting</span>
+        <span id="latencyBadge" class="badge">-- ms</span>
         <span id="resBadge" class="badge">-- x --</span>
         <span id="fpsBadge" class="badge">0 FPS</span>
       </div>
     </header>
     <main id="stage" class="stage">
       <canvas id="screenCanvas" width="540" height="1200"></canvas>
+      <div id="controlBanner" class="control-banner hidden">Mala खुद चला रहे हैं — Muse रुका है</div>
+      <div id="toast" class="toast hidden">Handback — Muse शुरू करे</div>
       <div id="overlay" class="overlay">
-        <strong id="overlayTitle">Connecting to Internet Relay...</strong>
+        <strong id="overlayTitle">Connecting...</strong>
         <span id="overlayDesc">Waiting for host phone ({{ room_id }}) to stream frames.</span>
       </div>
     </main>
+    <div class="control-bar">
+      <button id="takeoverBtn" type="button">✋ Takeover (मैं चलाऊँगा)</button>
+    </div>
     <nav class="nav">
-      <button onclick="sendKey('back')">◀ Back</button>
-      <button onclick="sendKey('home')">● Home</button>
-      <button onclick="sendKey('recents')">■ Recents</button>
-      <button onclick="sendKey('notifications')">▾ Shade</button>
-      <button id="audioEnable" onclick="enableAudio()">🔊 Audio</button>
+      <button type="button" data-key="back">◀ Back</button>
+      <button type="button" data-key="home">● Home</button>
+      <button type="button" data-key="recents">■ Recents</button>
+      <button type="button" data-key="notifications">▾ Shade</button>
+      <button type="button" id="audioEnable">🔊 Audio</button>
     </nav>
   </div>
   <script>
     const roomId = {{ room_id|tojson }};
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/ws/viewer/${encodeURIComponent(roomId)}`;
+    const baseTitle = document.title;
     const canvas = document.getElementById("screenCanvas");
     const ctx = canvas.getContext("2d");
     const stage = document.getElementById("stage");
@@ -118,10 +405,16 @@ VIEWER_HTML = """<!DOCTYPE html>
     const overlayDesc = document.getElementById("overlayDesc");
     const resBadge = document.getElementById("resBadge");
     const fpsBadge = document.getElementById("fpsBadge");
+    const latencyBadge = document.getElementById("latencyBadge");
+    const stateBadge = document.getElementById("stateBadge");
+    const controlBanner = document.getElementById("controlBanner");
+    const toast = document.getElementById("toast");
+    const takeoverBtn = document.getElementById("takeoverBtn");
 
     let ws = null;
     let devW = 1080, devH = 2400;
     let hasFrame = false;
+    let hostOnline = false;
     let startPt = null;
     let frameTimestamps = [];
     let isDrawing = false;
@@ -129,30 +422,57 @@ VIEWER_HTML = """<!DOCTYPE html>
     let audioContext = null;
     let audioEnabled = false;
     let nextAudioTime = 0;
+    let owner = "muse";
+    let ownerKnown = false;
+    let armed = false;
+    let armTimer = null;
+    let toastTimer = null;
+    let titleTimer = null;
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
+    let pingTimer = null;
+    let watchdogTimer = null;
+    let lastMsgAt = 0;
+    let rttEma = null;
+    let currentState = "";
 
+    function setState(state, title, desc) {
+      if (state === currentState && !title
+          && overlay.classList.contains("hidden")) return;
+      currentState = state;
+      stateBadge.textContent = state;
+      dot.className = "dot" + (state === "Live" ? " online"
+        : (state === "Reconnecting" || state === "Host offline") ? " offline" : "");
+      if (title) {
+        overlayTitle.textContent = title;
+        overlayDesc.textContent = desc || "";
+        overlay.classList.remove("hidden");
+        stage.classList.toggle("dimmed", hasFrame);
+      } else {
+        overlay.classList.add("hidden");
+        stage.classList.remove("dimmed");
+      }
+    }
+
+    function noteFrameDrawn() {
+      const now = performance.now();
+      frameTimestamps.push(now);
+      frameTimestamps = frameTimestamps.filter((t) => now - t < 1000);
+      fpsBadge.textContent = `${frameTimestamps.length} FPS`;
+      if (!hasFrame) hasFrame = true;
+      if (hostOnline) setState("Live");
+    }
+
+    // Latest-frame-only decode: while one frame decodes, only the newest
+    // pending frame is kept; older ones are dropped, never queued.
+    // createImageBitmap decodes off the main thread where available.
     function drawBlobFrame(blob) {
       if (isDrawing) {
         pendingBlob = blob;
         return;
       }
       isDrawing = true;
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-          canvas.width = img.naturalWidth;
-          canvas.height = img.naturalHeight;
-        }
-        ctx.drawImage(img, 0, 0);
-        URL.revokeObjectURL(url);
-        if (!hasFrame) {
-          hasFrame = true;
-          overlay.classList.add("hidden");
-        }
-        const now = performance.now();
-        frameTimestamps.push(now);
-        frameTimestamps = frameTimestamps.filter((t) => now - t < 1000);
-        fpsBadge.textContent = `${frameTimestamps.length} FPS`;
+      const finish = () => {
         isDrawing = false;
         if (pendingBlob) {
           const next = pendingBlob;
@@ -160,11 +480,30 @@ VIEWER_HTML = """<!DOCTYPE html>
           drawBlobFrame(next);
         }
       };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        isDrawing = false;
+      const drawBitmap = (bmp, w, h) => {
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        ctx.drawImage(bmp, 0, 0);
+        noteFrameDrawn();
       };
-      img.src = url;
+      if (window.createImageBitmap) {
+        createImageBitmap(blob).then((bmp) => {
+          try { drawBitmap(bmp, bmp.width, bmp.height); }
+          finally { if (bmp.close) bmp.close(); finish(); }
+        }).catch(() => finish());
+      } else {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          drawBitmap(img, img.naturalWidth, img.naturalHeight);
+          URL.revokeObjectURL(url);
+          finish();
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); finish(); };
+        img.src = url;
+      }
     }
 
     function enableAudio() {
@@ -208,33 +547,152 @@ VIEWER_HTML = """<!DOCTYPE html>
 
     document.getElementById("audioEnable").addEventListener("click", enableAudio);
 
+    function sendCmd(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      }
+    }
+
+    // ---- Takeover / Handback ----
+    function disarm() {
+      armed = false;
+      if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+      takeoverBtn.classList.remove("armed");
+      renderOwner();
+    }
+    function renderOwner() {
+      if (armed) return;
+      takeoverBtn.classList.toggle("owner-mala", owner === "mala");
+      takeoverBtn.textContent = owner === "mala"
+        ? "↩ Handback (Muse शुरू करे)"
+        : "✋ Takeover (मैं चलाऊँगा)";
+      controlBanner.classList.toggle("hidden", owner !== "mala");
+    }
+    function applyControlState(newOwner) {
+      const prev = owner;
+      const wasKnown = ownerKnown;
+      owner = newOwner === "mala" ? "mala" : "muse";
+      ownerKnown = true;
+      disarm();
+      if (titleTimer) { clearTimeout(titleTimer); titleTimer = null; }
+      if (owner === "mala") {
+        document.title = `[Mala चला रहे हैं] ${baseTitle}`;
+        toast.classList.add("hidden");
+      } else if (wasKnown && prev === "mala") {
+        // Handback: clear transient signal so a watching Muse browser
+        // task sees it at once; title carries it a bit longer.
+        document.title = `[Handback — Muse शुरू करे] ${baseTitle}`;
+        toast.textContent = "Handback — Muse शुरू करे";
+        toast.classList.remove("hidden");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.add("hidden"), 4000);
+        titleTimer = setTimeout(() => {
+          if (owner === "muse") document.title = baseTitle;
+        }, 15000);
+      } else {
+        document.title = baseTitle;
+      }
+      renderOwner();
+    }
+    takeoverBtn.addEventListener("click", () => {
+      if (!armed) {
+        armed = true;
+        takeoverBtn.classList.add("armed");
+        takeoverBtn.textContent = "पक्का? फिर दबाओ / Sure? Tap again";
+        armTimer = setTimeout(disarm, 3000);
+        return;
+      }
+      const action = owner === "mala" ? "handback" : "takeover";
+      disarm();
+      sendCmd({ type: action });
+    });
+
+    function startPingAndWatchdog() {
+      stopPingAndWatchdog();
+      lastMsgAt = Date.now();
+      pingTimer = setInterval(() => sendCmd({ type: "ping", t: Date.now() }), 2000);
+      sendCmd({ type: "ping", t: Date.now() });
+      watchdogTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN
+            && Date.now() - lastMsgAt > 7000) {
+          try { ws.close(); } catch (_) {}
+        }
+      }, 1000);
+    }
+    function stopPingAndWatchdog() {
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+    }
+
+    function scheduleReconnect() {
+      // Exponential backoff 1s -> 15s cap, with jitter.
+      const base = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt));
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+      reconnectAttempt += 1;
+      setState("Reconnecting", "Reconnecting...",
+        `Relay se dobara jud rahe hain (${Math.max(1, Math.round(delay / 1000))}s)...`);
+      reconnectTimer = setTimeout(connect, delay);
+    }
+
     function connect() {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (reconnectAttempt === 0) {
+        setState("Connecting", "Connecting...",
+          "Waiting for host phone to stream frames.");
+      }
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
-        dot.className = "dot online";
-        overlayTitle.textContent = "Relay Connected";
-        overlayDesc.textContent = "Waiting for live screen frame from phone...";
+        reconnectAttempt = 0;
+        startPingAndWatchdog();
+        if (!hostOnline) {
+          setState("Connecting", "Relay Connected",
+            "Waiting for live screen frame from phone...");
+        }
       };
       ws.onclose = () => {
-        dot.className = "dot offline";
-        overlay.classList.remove("hidden");
-        overlayTitle.textContent = "Relay Disconnected";
-        overlayDesc.textContent = "Reconnecting in 2 seconds...";
-        setTimeout(connect, 2000);
+        stopPingAndWatchdog();
+        hostOnline = false;
+        fpsBadge.textContent = "0 FPS";
+        latencyBadge.textContent = "-- ms";
+        scheduleReconnect();
       };
+      ws.onerror = () => { try { ws.close(); } catch (_) {} };
       ws.onmessage = (ev) => {
+        lastMsgAt = Date.now();
         if (typeof ev.data === "string") {
           try {
             const msg = JSON.parse(ev.data);
+            if (msg.type === "pong" && typeof msg.t === "number") {
+              const rtt = Math.max(0, Date.now() - msg.t);
+              rttEma = rttEma === null ? rtt : Math.round(rttEma * 0.5 + rtt * 0.5);
+              latencyBadge.textContent = `${rttEma} ms`;
+            }
             if (msg.width && msg.height) {
               devW = msg.width; devH = msg.height;
               resBadge.textContent = `${devW} x ${devH}`;
             }
+            if (msg.type === "host_online") {
+              hostOnline = true;
+              if (hasFrame) setState("Live");
+              else setState("Connecting", "Host online",
+                "Waiting for live screen frame from phone...");
+            }
             if (msg.type === "host_offline") {
-              overlay.classList.remove("hidden");
-              overlayTitle.textContent = "Host phone offline";
-              overlayDesc.textContent = "Waiting for the phone to start screen sharing...";
+              hostOnline = false;
+              fpsBadge.textContent = "0 FPS";
+              frameTimestamps = [];
+              setState("Host offline", "Host phone offline",
+                "Waiting for the phone to start screen sharing...");
+            }
+            if (msg.type === "control_state") {
+              applyControlState(msg.owner);
+            }
+            if (msg.type === "control_blocked") {
+              controlBanner.classList.remove("hidden", "flash");
+              void controlBanner.offsetWidth;
+              controlBanner.classList.add("flash");
+              setTimeout(() => controlBanner.classList.remove("flash"), 1000);
             }
           } catch (_) {}
           return;
@@ -251,6 +709,9 @@ VIEWER_HTML = """<!DOCTYPE html>
     }
     connect();
 
+    // Canvas CSS keeps the device aspect ratio (max-width/height, auto),
+    // so its bounding rect is exactly the displayed screen at any size:
+    // mapping through the rect is correct regardless of window size.
     function toDevice(cx, cy) {
       const r = canvas.getBoundingClientRect();
       return {
@@ -267,27 +728,23 @@ VIEWER_HTML = """<!DOCTYPE html>
       stage.appendChild(el);
       el.addEventListener("animationend", () => el.remove());
     }
-    function sendCmd(obj) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(obj));
-      }
-    }
-    function sendKey(action) { sendCmd({ type: "key", action }); }
 
+    // Tap is sent on pointerdown for instant response. If the finger then
+    // drags >12px, a swipe follows on pointerup and the host cancels the
+    // pending tap when the swipe arrives within 90ms.
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       const pt = toDevice(e.clientX, e.clientY);
       startPt = { x: pt.x, y: pt.y, cx: e.clientX, cy: e.clientY, t: performance.now() };
       ripple(e.clientX, e.clientY);
+      sendCmd({ type: "tap", x: pt.x, y: pt.y });
     });
     canvas.addEventListener("pointerup", (e) => {
       if (!startPt) return;
-      const end = toDevice(e.clientX, e.clientY);
       const dist = Math.hypot(e.clientX - startPt.cx, e.clientY - startPt.cy);
-      if (dist < 12) {
-        sendCmd({ type: "tap", x: end.x, y: end.y });
-      } else {
+      if (dist > 12) {
+        const end = toDevice(e.clientX, e.clientY);
         sendCmd({
           type: "swipe",
           x1: startPt.x, y1: startPt.y, x2: end.x, y2: end.y,
@@ -298,6 +755,15 @@ VIEWER_HTML = """<!DOCTYPE html>
       startPt = null;
     });
     canvas.addEventListener("pointercancel", () => { startPt = null; });
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // Nav keys fire on pointerdown too, not on click release.
+    document.querySelectorAll("[data-key]").forEach((btn) => {
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        sendCmd({ type: "key", action: btn.dataset.key });
+      });
+    });
   </script>
 </body>
 </html>"""
@@ -314,8 +780,25 @@ def home():
 @app.route("/health")
 def health():
     with rooms_lock:
-        active_hosts = len(host_sockets)
-    return jsonify({"ok": True, "active_hosts": active_hosts})
+        active_hosts = len(host_conns)
+        active_viewers = sum(len(v) for v in viewer_conns.values())
+    return jsonify({"ok": True, "active_hosts": active_hosts,
+                    "active_viewers": active_viewers})
+
+
+@app.route("/control/<room_id>")
+def control(room_id):
+    """Current takeover/handback state for a room, so Muse can poll for
+    handback instead of needing a chat message. The room id in the URL is
+    the shared secret, same as the viewer/host URLs."""
+    with rooms_lock:
+        state = _control_state_locked(room_id)
+        return jsonify({
+            "room_id": room_id,
+            "owner": state["owner"],
+            "since": state["since"],
+            "log": list(state["log"]),
+        })
 
 
 @app.route("/view/<room_id>")
@@ -324,59 +807,78 @@ def view_room(room_id):
 
 
 def _handle_ws_host(ws, room_id):
-
+    conn = _HostConn(ws, room_id)
+    conn.start()
     with rooms_lock:
-        host_sockets[room_id] = ws
-        viewers = list(viewer_sockets[room_id])
+        old = host_conns.get(room_id)
+        host_conns[room_id] = conn
+        viewers = list(viewer_conns[room_id])
         viewer_count = len(viewers)
+        control_msg = json.dumps(_control_msg_locked(room_id))
+    if old is not None and old is not conn:
+        # Replaced: close the old host. Its cleanup sees it is no longer
+        # the current host and does not send host_offline (no flicker).
+        old.stop()
+        old.close_socket()
     for v in viewers:
-        try:
-            v.send(json.dumps({"type": "host_online"}))
-        except Exception:
-            pass
+        v.enqueue_control(json.dumps({"type": "host_online"}))
+    conn.enqueue_control(control_msg)
     if viewer_count > 0:
-        try:
-            ws.send(json.dumps({"type": "viewer_count", "count": viewer_count}))
-            ws.send(json.dumps({"type": "request_frame"}))
-        except Exception:
-            pass
+        conn.enqueue_control(
+            json.dumps({"type": "viewer_count", "count": viewer_count}))
+        conn.enqueue_control(json.dumps({"type": "request_frame"}))
 
     try:
         while True:
-            msg = ws.receive()
+            try:
+                msg = ws.receive()
+            except Exception:
+                break
             if msg is None:
                 break
+            conn.last_activity = time.monotonic()
+            with rooms_lock:
+                if host_conns.get(room_id) is not conn:
+                    break  # replaced mid-stream: drop anything further
+                viewers = list(viewer_conns[room_id])
             if isinstance(msg, str):
                 try:
-                    meta = json.loads(msg)
-                    if "width" in meta and "height" in meta:
-                        with rooms_lock:
-                            latest_meta[room_id] = {"width": meta["width"], "height": meta["height"]}
+                    parsed = json.loads(msg)
                 except Exception:
-                    pass
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                    conn.enqueue_control(json.dumps(
+                        {"type": "pong", "t": parsed.get("t")}))
+                    continue  # never forwarded to viewers
+                if isinstance(parsed, dict) and "width" in parsed \
+                        and "height" in parsed:
+                    with rooms_lock:
+                        latest_meta[room_id] = {
+                            "width": parsed["width"],
+                            "height": parsed["height"]}
+                for v in viewers:
+                    v.enqueue_control(msg)
             elif isinstance(msg, (bytes, bytearray)):
-                # Cache only JPEG screen frames, never short-lived audio packets.
-                if not (len(msg) >= 4 and bytes(msg[:4]) == b"TCAU"):
+                data = bytes(msg)
+                if data[:4] == AUDIO_PREFIX:
+                    for v in viewers:
+                        v.enqueue_audio(data)
+                else:
+                    # Cache only JPEG screen frames, never audio packets.
                     with rooms_lock:
-                        latest_frame[room_id] = bytes(msg)
-            with rooms_lock:
-                viewers = list(viewer_sockets[room_id])
-            for v in viewers:
-                try:
-                    v.send(msg)
-                except Exception:
-                    with rooms_lock:
-                        viewer_sockets[room_id].discard(v)
+                        latest_frame[room_id] = data
+                    for v in viewers:
+                        v.enqueue_frame(data)  # deposit only, never blocks
     finally:
         with rooms_lock:
-            if host_sockets.get(room_id) is ws:
-                host_sockets.pop(room_id, None)
-            viewers = list(viewer_sockets[room_id])
-        for v in viewers:
-            try:
-                v.send(json.dumps({"type": "host_offline"}))
-            except Exception:
-                pass
+            is_current = host_conns.get(room_id) is conn
+            if is_current:
+                host_conns.pop(room_id, None)
+            viewers = list(viewer_conns[room_id])
+        conn.stop()
+        if is_current:
+            for v in viewers:
+                v.enqueue_control(json.dumps({"type": "host_offline"}))
 
 
 # Register each Flask-Sock route separately. Sock.route registers the endpoint
@@ -395,52 +897,75 @@ def ws_host_legacy(ws, viewer_room_id, room_id):
 
 @sock.route("/ws/viewer/<room_id>")
 def ws_viewer(ws, room_id):
+    conn = _ViewerConn(ws, room_id)
+    conn.start()
     with rooms_lock:
-        viewer_sockets[room_id].add(ws)
+        viewer_conns[room_id].add(conn)
         meta = latest_meta.get(room_id)
         cached_frame = latest_frame.get(room_id)
-        host_ws = host_sockets.get(room_id)
-        count = len(viewer_sockets[room_id])
+        host = host_conns.get(room_id)
+        count = len(viewer_conns[room_id])
+        control_msg = json.dumps(_control_msg_locked(room_id))
 
     if meta:
-        try:
-            ws.send(json.dumps({"type": "meta", **meta}))
-        except Exception:
-            pass
+        conn.enqueue_control(json.dumps({"type": "meta", **meta}))
+    conn.enqueue_control(control_msg)
+    conn.enqueue_control(json.dumps(
+        {"type": "host_online" if host is not None else "host_offline"}))
     if cached_frame:
-        try:
-            ws.send(cached_frame)
-        except Exception:
-            pass
-    if host_ws:
-        try:
-            host_ws.send(json.dumps({"type": "viewer_count", "count": count}))
-            host_ws.send(json.dumps({"type": "request_frame"}))
-        except Exception:
-            pass
+        conn.enqueue_frame(cached_frame)
+    if host is not None:
+        host.enqueue_control(
+            json.dumps({"type": "viewer_count", "count": count}))
+        host.enqueue_control(json.dumps({"type": "request_frame"}))
 
     try:
         while True:
-            cmd = ws.receive()
+            try:
+                cmd = ws.receive()
+            except Exception:
+                break
             if cmd is None:
                 break
-            with rooms_lock:
-                host_ws = host_sockets.get(room_id)
-            if host_ws:
+            conn.last_activity = time.monotonic()
+            if isinstance(cmd, str):
                 try:
-                    host_ws.send(cmd)
+                    parsed = json.loads(cmd)
                 except Exception:
-                    pass
+                    parsed = None
+                if isinstance(parsed, dict):
+                    mtype = parsed.get("type")
+                    if mtype == "ping":
+                        conn.enqueue_control(json.dumps(
+                            {"type": "pong", "t": parsed.get("t")}))
+                        continue  # never forwarded to host
+                    if mtype == "takeover":
+                        _set_owner(room_id, "mala")
+                        continue
+                    if mtype == "handback":
+                        _set_owner(room_id, "muse")
+                        continue
+                    if mtype in ("tap", "swipe", "key"):
+                        with rooms_lock:
+                            owner = _control_state_locked(room_id)["owner"]
+                        if owner == "mala":
+                            # Mala is driving: drop viewer input, frames
+                            # and ping keep flowing. Throttled notice so
+                            # the UI can flash the banner.
+                            now = time.monotonic()
+                            if now - conn.last_blocked_notice \
+                                    >= BLOCKED_NOTICE_INTERVAL:
+                                conn.last_blocked_notice = now
+                                conn.enqueue_control(json.dumps(
+                                    {"type": "control_blocked"}))
+                            continue
+            with rooms_lock:
+                host = host_conns.get(room_id)
+            if host is not None:
+                host.enqueue_control(cmd)  # never blocks this viewer
     finally:
-        with rooms_lock:
-            viewer_sockets[room_id].discard(ws)
-            host_ws = host_sockets.get(room_id)
-            count = len(viewer_sockets[room_id])
-        if host_ws:
-            try:
-                host_ws.send(json.dumps({"type": "viewer_count", "count": count}))
-            except Exception:
-                pass
+        _cleanup_viewer(conn)
+        conn.close_socket()
 
 
 if __name__ == "__main__":
