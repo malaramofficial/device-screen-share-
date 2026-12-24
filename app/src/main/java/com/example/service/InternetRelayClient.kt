@@ -200,7 +200,7 @@ class InternetRelayClient(
     // A pending backoff reconnect must not fire later and replace the
     // socket we are about to open (e.g. manual configure during backoff).
     reconnectGeneration.incrementAndGet()
-    mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
+    reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
 
     val wsBase =
       when {
@@ -350,14 +350,12 @@ class InternetRelayClient(
     val backoffMs = min(1000L shl min(attempt, 4), 15_000L)
     val delayMs = backoffMs + Random.nextLong(0L, 501L)
     val generation = reconnectGeneration.incrementAndGet()
-    mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
-    mainHandler.postAtTime(
-      {
-        if (active.get() && generation == reconnectGeneration.get()) openSocket()
-      },
-      RECONNECT_TOKEN,
-      SystemClock.uptimeMillis() + delayMs,
-    )
+    reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+    val runnable = Runnable {
+      if (active.get() && generation == reconnectGeneration.get()) openSocket()
+    }
+    reconnectRunnable = runnable
+    mainHandler.postDelayed(runnable, delayMs)
   }
 
   // ---- RTT ping/pong -------------------------------------------------------
@@ -367,21 +365,20 @@ class InternetRelayClient(
     // a loop for it (claimTerminalCallback bumped the socket generation).
     if (socketGen != socketGeneration.get()) return
     val generation = pingLoopGeneration.incrementAndGet()
-    mainHandler.removeCallbacksAndMessages(PING_TOKEN)
+    pingRunnable?.let { mainHandler.removeCallbacks(it) }
     schedulePing(generation, initialDelayMs = 0L)
   }
 
   private fun stopPingLoop() {
     pingLoopGeneration.incrementAndGet()
-    mainHandler.removeCallbacksAndMessages(PING_TOKEN)
+    pingRunnable?.let { mainHandler.removeCallbacks(it) }
   }
 
   private fun schedulePing(generation: Int, initialDelayMs: Long) {
-    mainHandler.postDelayed(
-      {
+    val runnable = Runnable {
         // Generation guard: a ping runnable that was already executing when
         // stopPingLoop() removed callbacks must not resurrect the loop.
-        if (generation != pingLoopGeneration.get() || !active.get()) return@postDelayed
+        if (generation != pingLoopGeneration.get() || !active.get()) return@Runnable
         val ws = currentSocket
         if (ws != null && currentState.status == RelayConnectionStatus.CONNECTED) {
           // t is echoed back verbatim by the relay in the pong; monotonic
@@ -392,10 +389,9 @@ class InternetRelayClient(
           }
         }
         schedulePing(generation, initialDelayMs = PING_INTERVAL_MS)
-      },
-      PING_TOKEN,
-      initialDelayMs,
-    )
+    }
+    pingRunnable = runnable
+    mainHandler.postDelayed(runnable, initialDelayMs)
   }
 
   private fun handlePong(json: JSONObject) {
@@ -595,7 +591,7 @@ class InternetRelayClient(
   ) {
     active.set(false)
     reconnectGeneration.incrementAndGet()
-    mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
+    reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
     stopPingLoop()
     cancelPendingTaps()
     synchronized(socketLock) {
@@ -625,6 +621,8 @@ class InternetRelayClient(
     )
   }
 
+  @Volatile private var reconnectRunnable: Runnable? = null
+  @Volatile private var pingRunnable: Runnable? = null
   private val stateLock = Any()
 
   private fun updateState(newState: InternetRelayState) {
@@ -643,8 +641,6 @@ class InternetRelayClient(
   }
 
   companion object {
-    private val RECONNECT_TOKEN = Any()
-    private val PING_TOKEN = Any()
     private const val PING_INTERVAL_MS = 2_000L
     private const val TAP_DELAY_MS = 90L
 
