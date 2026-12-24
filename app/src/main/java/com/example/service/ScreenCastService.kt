@@ -219,8 +219,9 @@ class ScreenCastService : Service() {
     physicalWidth = w
     physicalHeight = h
 
-    // Keep stream width <= 540px (multiple of 2) so frames stay ~20-45 KB for fast 4G/5G streaming
-    val scale = (540f / physicalWidth.coerceAtLeast(1)).coerceAtMost(0.55f)
+    // Light by default: stream width <= 400px so frames stay small and
+    // control feedback is fast; viewer Sharp button raises quality briefly.
+    val scale = (400f / physicalWidth.coerceAtLeast(1)).coerceAtMost(0.42f)
     streamWidth = ((physicalWidth * scale).toInt().coerceAtLeast(240) / 2) * 2
     streamHeight = ((physicalHeight * scale).toInt().coerceAtLeast(320) / 2) * 2
 

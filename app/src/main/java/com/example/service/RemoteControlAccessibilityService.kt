@@ -42,14 +42,20 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     _isConnected.value = false
   }
 
-  fun performTap(x: Float, y: Float): Boolean {
+  fun performTap(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
     val safeX = x.coerceAtLeast(0f)
     val safeY = y.coerceAtLeast(0f)
     val path = Path().apply { moveTo(safeX, safeY) }
     val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     mainHandler.post {
-      dispatchGesture(gesture, null, null)
+      val cb =
+        if (onDone == null) null
+        else object : GestureResultCallback() {
+          override fun onCompleted(g: GestureDescription?) { onDone(true) }
+          override fun onCancelled(g: GestureDescription?) { onDone(false) }
+        }
+      if (!dispatchGesture(gesture, cb, mainHandler)) onDone?.invoke(false)
     }
     return true
   }
@@ -60,6 +66,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     x2: Float,
     y2: Float,
     durationMs: Long,
+    onDone: ((Boolean) -> Unit)? = null,
   ): Boolean {
     val path =
       Path().apply {
@@ -70,7 +77,13 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     mainHandler.post {
-      dispatchGesture(gesture, null, null)
+      val cb =
+        if (onDone == null) null
+        else object : GestureResultCallback() {
+          override fun onCompleted(g: GestureDescription?) { onDone(true) }
+          override fun onCancelled(g: GestureDescription?) { onDone(false) }
+        }
+      if (!dispatchGesture(gesture, cb, mainHandler)) onDone?.invoke(false)
     }
     return true
   }
@@ -108,105 +121,156 @@ class RemoteControlAccessibilityService : AccessibilityService() {
   }
 
   private fun insertTextInternal(text: String, mode: String): Boolean {
-    val root = rootInActiveWindow ?: return false
-    var node: AccessibilityNodeInfo? = null
-    try {
-      node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-      if (node == null || !node.isEditable) {
-        node?.recycle()
-        node = findFocusedEditable(root)
-      }
-      if (node == null) return false
-
-      val existing = node.text?.toString() ?: ""
-      val newText =
-        when (mode) {
-          "replace" -> text
-          "append" -> existing + text
-          else -> {
-            // insert: replace current selection (or cursor point) with text
-            var start = node.textSelectionStart
-            var end = node.textSelectionEnd
-            if (start < 0 || end < start || end > existing.length) {
-              start = existing.length
-              end = existing.length
+    // Direct insert ('भेजो'): no paste bubble / long-press needed. If the
+    // field lost focus (YouTube search did this), re-focus the editable
+    // node ourselves and retry once before giving up.
+    repeat(2) { attempt ->
+      val root = rootInActiveWindow ?: return false
+      var node: AccessibilityNodeInfo? = null
+      try {
+        node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (node == null || !node.isEditable) {
+          node?.recycle()
+          node = findFocusedEditable(root) ?: findAnyEditable(root)
+        }
+        if (node == null) return false
+        if (!node.isFocused) {
+          // Ask the field to take focus directly; click only as last resort
+          // on retry, since a click can move the cursor / open suggestions.
+          val focused = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+          if (!focused && attempt == 1) {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+          }
+          if (attempt == 0) {
+            Thread.sleep(120L)
+            return@repeat
+          }
+        }
+        val rawExisting = node.text?.toString() ?: ""
+        // Chrome/YouTube expose the hint as text when empty; splicing into
+        // the hint corrupts the value, so treat hint-only as empty.
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          node.hintText?.toString() ?: ""
+        } else ""
+        val existing = if (rawExisting == hint) "" else rawExisting
+        val selStart = node.textSelectionStart
+        val selEnd = node.textSelectionEnd
+        val newText =
+          when (mode) {
+            "replace" -> text
+            "append" -> existing + text
+            else -> {
+              var start = selStart
+              var end = selEnd
+              if (start < 0 || end < start || end > existing.length) {
+                start = existing.length
+                end = existing.length
+              }
+              existing.substring(0, start) + text + existing.substring(end)
             }
-            existing.substring(0, start) + text + existing.substring(end)
           }
-        }
-
-      val cursorAfter =
-        when (mode) {
-          "replace" -> text.length
-          "append" -> newText.length
-          else -> {
-            val s = node.textSelectionStart
-            if (s in 0..existing.length) s + text.length else newText.length
+        val cursorAfter =
+          when (mode) {
+            "replace" -> text.length
+            "append" -> newText.length
+            else -> if (selStart in 0..existing.length) selStart + text.length
+                    else newText.length
           }
-        }
-      val supportsSetText =
-        node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
-      if (supportsSetText) {
+        // Try SET_TEXT even if not advertised: some WebView/Chrome inputs
+        // support it without listing it. Verify the value actually landed;
+        // a true return with unchanged text is a failure, not success.
         val args = Bundle().apply {
           putCharSequence(
             AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
         }
         if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-          // Put cursor right after the inserted text.
-          val cursor = cursorAfter.coerceAtMost(newText.length)
+          node.refresh()
+          val landed = node.text?.toString() ?: ""
+          if (landed == newText || landed.contains(text)) {
+            val cursor = cursorAfter.coerceAtMost(newText.length)
+            val selArgs = Bundle().apply {
+              putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+              putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            return true
+          }
+        }
+        if (attempt == 0) {
+          node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+          Thread.sleep(120L)
+          return@repeat
+        }
+        // Last-resort fallback: clipboard paste. Restore old clipboard.
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE)
+          as? ClipboardManager ?: return false
+        val oldClip = clipboard.primaryClip
+        if (mode == "replace") {
           val selArgs = Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
+              existing.length)
           }
           node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-          return true
         }
-      }
-
-      // Fallback: clipboard paste (inserts at cursor). For replace, first
-      // select all so paste overwrites. Restore old clipboard afterwards.
-      val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        ?: return false
-      val oldClip = clipboard.primaryClip
-      if (mode == "replace") {
-        val selArgs = Bundle().apply {
-          putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-          putInt(
-            AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existing.length)
+        clipboard.setPrimaryClip(ClipData.newPlainText("termuxcast", text))
+        val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        mainHandler.postDelayed({
+          try {
+            if (oldClip != null) clipboard.setPrimaryClip(oldClip)
+          } catch (_: Exception) {}
+        }, 600L)
+        if (pasted) {
+          Thread.sleep(80L)
+          node.refresh()
+          val landed = node.text?.toString() ?: ""
+          return landed.contains(text)
         }
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        return false
+      } finally {
+        node?.recycle()
+        root.recycle()
       }
-      clipboard.setPrimaryClip(ClipData.newPlainText("termuxcast", text))
-      val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-      mainHandler.postDelayed({
-        try {
-          if (oldClip != null) clipboard.setPrimaryClip(oldClip)
-        } catch (_: Exception) {}
-      }, 600L)
-      return pasted
-    } finally {
-      node?.recycle()
-      root.recycle()
     }
+    return false
   }
 
   private fun findFocusedEditable(
     root: AccessibilityNodeInfo,
+  ): AccessibilityNodeInfo? = findEditable(root, focusedOnly = true)
+
+  private fun findAnyEditable(
+    root: AccessibilityNodeInfo,
+  ): AccessibilityNodeInfo? = findEditable(root, focusedOnly = false)
+
+  private fun findEditable(
+    root: AccessibilityNodeInfo,
+    focusedOnly: Boolean,
   ): AccessibilityNodeInfo? {
     val queue = ArrayDeque<AccessibilityNodeInfo>()
     queue.add(AccessibilityNodeInfo.obtain(root))
     var visited = 0
-    while (queue.isNotEmpty() && visited < 400) {
+    var fallback: AccessibilityNodeInfo? = null
+    while (queue.isNotEmpty() && visited < 600) {
       val n = queue.removeFirst()
       visited++
-      if (n.isEditable && n.isFocused) return n
+      if (n.isEditable && n.isEnabled && n.isVisibleToUser) {
+        if (n.isFocused) {
+          fallback?.recycle()
+          queue.forEach { it.recycle() }
+          return n
+        }
+        if (!focusedOnly && fallback == null && n.isFocusable) {
+          fallback = AccessibilityNodeInfo.obtain(n)
+        }
+      }
       for (i in 0 until n.childCount) {
         n.getChild(i)?.let { queue.add(it) }
       }
       n.recycle()
     }
     queue.forEach { it.recycle() }
-    return null
+    return fallback
   }
 
   fun performNavAction(action: String): Boolean {

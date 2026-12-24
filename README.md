@@ -173,3 +173,17 @@ text box (⌨ भेजो / बदलो) and an X/Y Command Tap row for manual
 Batch (fastest): `tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300},{type:"key",action:"back"}])`
 or shortcut `tcTapText(x, y, "पूरा text")` — one command, phone executes
 the sequence back-to-back with minimal internal delays.
+
+## Speed: light frames, ack, expiry, direct text
+
+- Frames are light by default (400px stream, lower JPEG quality/scale) for
+  fast control feedback. **🔍 Sharp** button / `tcSharp()` raises quality
+  for ~6 seconds to read small text.
+- Every tap/swipe/key/text/batch carries `id` + `expires_at`. Relay acks
+  immediately (`queued`), phone acks `executed`/`failed`; viewer badge
+  shows ✓ हो गया. Do not re-tap while waiting.
+- Commands older than 3s (batch steps: 3s after their scheduled time) are
+  dropped as `expired` at relay, host queue, and phone — delayed taps
+  never land on a changed screen. Takeover cancels all queued commands.
+- `⌨ भेजो` insert is direct (setText, focus recovery, verified landing);
+  paste/long-press is only a last-resort fallback.

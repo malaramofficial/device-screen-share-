@@ -24,6 +24,8 @@ AUDIO_PREFIX = b"TCAU"
 AUDIO_QUEUE_MAX = 8
 CONTROL_LOG_MAX = 50
 BLOCKED_NOTICE_INTERVAL = 1.0  # seconds, per viewer
+COMMAND_TTL_MS = 3000  # tap/text/batch older than this never execute
+COMMAND_TYPES = ("tap", "swipe", "key", "text", "batch")
 
 
 def _now_ms():
@@ -198,6 +200,19 @@ class _HostConn:
                 if self.closed:
                     return
                 data = self.control_q.popleft()
+            # Stale-command expiry: a tap/text that sat in this queue past
+            # its deadline must never land on a changed screen.
+            try:
+                _p = json.loads(data) if isinstance(data, str) else None
+            except Exception:
+                _p = None
+            if isinstance(_p, dict) and _p.get("type") in COMMAND_TYPES:
+                _exp = _p.get("expires_at")
+                if isinstance(_exp, (int, float)) and _now_ms() > _exp:
+                    _notify_viewers(self.room_id, json.dumps({
+                        "type": "cmd_ack", "id": _p.get("id"),
+                        "cmd": _p.get("type"), "status": "expired"}))
+                    continue
             try:
                 self.ws.send(data)
             except Exception:
@@ -372,6 +387,7 @@ VIEWER_HTML = """<!DOCTYPE html>
         <span id="latencyBadge" class="badge">-- ms</span>
         <span id="resBadge" class="badge">-- x --</span>
         <span id="fpsBadge" class="badge">0 FPS</span>
+        <span id="ackBadge" class="badge">—</span>
       </div>
     </header>
     <main id="stage" class="stage">
@@ -395,6 +411,7 @@ VIEWER_HTML = """<!DOCTYPE html>
       <input id="tapX" type="number" inputmode="numeric" placeholder="X" style="max-width:90px" />
       <input id="tapY" type="number" inputmode="numeric" placeholder="Y" style="max-width:90px" />
       <button type="submit" title="Exact coordinates पर तुरंत tap">👆 Command Tap</button>
+      <button type="button" id="sharpBtn" title="कुछ सेकंड साफ़ frame">🔍 Sharp</button>
     </form>
     <nav class="nav">
       <button type="button" data-key="back">◀ Back</button>
@@ -560,11 +577,40 @@ VIEWER_HTML = """<!DOCTYPE html>
 
     document.getElementById("audioEnable").addEventListener("click", enableAudio);
 
-    function sendCmd(obj) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(obj));
-      }
+    const ackBadge = document.getElementById("ackBadge");
+    const pendingCmds = new Map();
+    let cmdSeq = 0;
+    window.tcLastAck = null;
+    function showAck(id, status) {
+      ackBadge.textContent = status === "executed" ? "✓ हो गया"
+        : status === "queued" ? "… भेजा"
+        : status === "expired" ? "⌛ पुराना रद्द"
+        : status === "blocked" ? "✋ रुका है"
+        : status === "failed" ? "✗ नहीं हुआ" : status;
+      window.tcLastAck = { id, status, at: Date.now() };
     }
+    function sendCmd(obj) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return null;
+      if (["tap","swipe","key","text","batch"].includes(obj.type)) {
+        // Every command carries an id + expiry: relay acks at once, phone
+        // acks on execution, and anything older than 3s is dropped instead
+        // of landing late on a changed screen. No need to tap twice.
+        obj.id = obj.id || `c${Date.now().toString(36)}-${++cmdSeq}`;
+        obj.sent_at = Date.now();
+        obj.expires_at = obj.sent_at + 3000 +
+          (obj.type === "batch" ? 10000 : 0);
+        pendingCmds.set(obj.id, obj.type);
+        showAck(obj.id, "queued");
+        setTimeout(() => {
+          if (pendingCmds.delete(obj.id)) showAck(obj.id, "expired");
+        }, obj.type === "batch" ? 13000 : 3500);
+      }
+      ws.send(JSON.stringify(obj));
+      return obj.id || null;
+    }
+    document.getElementById("sharpBtn").addEventListener("click", () =>
+      sendCmd({ type: "frame_quality", mode: "sharp" }));
+    window.tcSharp = () => sendCmd({ type: "frame_quality", mode: "sharp" });
 
     // ---- Takeover / Handback ----
     function disarm() {
@@ -701,6 +747,10 @@ VIEWER_HTML = """<!DOCTYPE html>
             if (msg.type === "control_state") {
               applyControlState(msg.owner);
             }
+            if (msg.type === "cmd_ack") {
+              if (msg.status !== "queued") pendingCmds.delete(msg.id);
+              showAck(msg.id, msg.status);
+            }
             if (msg.type === "control_blocked") {
               controlBanner.classList.remove("hidden", "flash");
               void controlBanner.offsetWidth;
@@ -784,7 +834,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     function sendText(mode) {
       const val = textInput.value;
       if (!val) return;
-      sendCmd({ type: "text", text: val, mode });
+      sendCmd({ type: "text", text: val, mode, delay_ms: 0 });
       textInput.value = "";
     }
     document.getElementById("textForm").addEventListener("submit", (e) => {
@@ -800,7 +850,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     window.tcTap = (x, y) => sendCmd({ type: "tap", x: Math.round(x), y: Math.round(y), instant: true });
     window.tcSwipe = (x1, y1, x2, y2, duration = 250) =>
       sendCmd({ type: "swipe", x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), duration });
-    window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode });
+    window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode, delay_ms: 0 });
     window.tcKey = (action) => sendCmd({ type: "key", action });
     // Batch: whole sequence in ONE command, phone executes back-to-back.
     // tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300}])
@@ -996,9 +1046,26 @@ def ws_viewer(ws, room_id):
                     if mtype == "handback":
                         _set_owner(room_id, "muse")
                         continue
-                    if mtype in ("tap", "swipe", "key", "text", "batch"):
+                    if mtype == "frame_quality":
+                        pass  # forwarded to host below; not an input command
+                    elif mtype in COMMAND_TYPES:
+                        # Immediate ack so the viewer never re-taps while
+                        # waiting; stale commands expire here, not on phone.
+                        _exp = parsed.get("expires_at")
+                        if isinstance(_exp, (int, float)) \
+                                and _now_ms() > _exp:
+                            conn.enqueue_control(json.dumps({
+                                "type": "cmd_ack", "id": parsed.get("id"),
+                                "cmd": mtype, "status": "expired"}))
+                            continue
                         with rooms_lock:
                             owner = _control_state_locked(room_id)["owner"]
+                            _has_host = room_id in host_conns
+                        conn.enqueue_control(json.dumps({
+                            "type": "cmd_ack", "id": parsed.get("id"),
+                            "cmd": mtype,
+                            "status": "blocked" if owner == "mala"
+                            else "queued" if _has_host else "failed"}))
                         if owner == "mala":
                             # Mala is driving: drop viewer input, frames
                             # and ping keep flowing. Throttled notice so

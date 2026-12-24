@@ -109,6 +109,13 @@ class InternetRelayClient(
   // runnables execute on the main handler.
   private val tapLock = Any()
   private val pendingTaps = ArrayDeque<Runnable>()
+  // All scheduled command runnables (batch steps, delayed text) so takeover
+  // or disconnect cancels everything queued, not just taps.
+  private val scheduledCommands =
+    java.util.Collections.synchronizedSet(mutableSetOf<Runnable>())
+  // Sharp-on-demand window: light frames by default, one sharp burst when
+  // the viewer asks (frame_quality) to read small text.
+  @Volatile private var sharpUntilMs: Long = 0L
 
   /** Last measured relay RTT in ms (EMA-smoothed), or -1 if unknown yet. */
   val currentRttMs: Long
@@ -135,6 +142,7 @@ class InternetRelayClient(
    * are intentionally small.)
    */
   fun adaptiveProfile(): AdaptiveEncodeProfile {
+    if (SystemClock.elapsedRealtime() < sharpUntilMs) return SHARP_PROFILE
     val rtt = rttMs
     var tier =
       when {
@@ -338,6 +346,7 @@ class InternetRelayClient(
     }
     stopPingLoop()
     cancelPendingTaps()
+    cancelScheduledCommands()
     rttMs = -1L // stale RTT must not drive the profile after reconnect
     return active.get()
   }
@@ -456,11 +465,26 @@ class InternetRelayClient(
           onFrameRequested()
           return
         }
+        "frame_quality" -> {
+          if (json.optString("mode") == "sharp") {
+            sharpUntilMs = SystemClock.elapsedRealtime() + 6_000L
+            onFrameRequested()
+          }
+          return
+        }
         "tap", "swipe", "key", "text", "batch" -> {
           // Defense in depth: the relay already drops viewer commands while
           // Mala has taken over, but never execute one that somehow arrives.
           if (controlOwner == InternetRelayState.OWNER_MALA) {
             logBlockedCommandThrottled()
+            sendAck(json, "blocked")
+            return
+          }
+          // Stale expiry on the phone too (relay already checks): a command
+          // older than its deadline must not land on a changed screen.
+          val expiresAt = json.optLong("expires_at", 0L)
+          if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
+            sendAck(json, "expired")
             return
           }
         }
@@ -470,6 +494,7 @@ class InternetRelayClient(
       val service = RemoteControlAccessibilityService.instance
       if (service == null) {
         onRemoteInputLog("Internet input ignored (Accessibility Off)")
+        sendAck(json, "failed")
         return
       }
 
@@ -498,12 +523,18 @@ class InternetRelayClient(
                 if (action.optString("type") == "text" && !action.has("delay_ms")) {
                   action.put("delay_ms", 90L)
                 }
-                val raw = action.toString()
+                if (!action.has("id")) {
+                  action.put("id", "${json.optString("id", "batch")}:$i")
+                }
                 val at = offsetMs
+                // Each step expires 3 s after its own scheduled time.
+                action.put(
+                  "expires_at", System.currentTimeMillis() + at + 3_000L)
+                val raw = action.toString()
                 if (at <= 0L) {
                   handleServerMessage(raw)
                 } else {
-                  mainHandler.postDelayed({ handleServerMessage(raw) }, at)
+                  scheduleCommand(at) { handleServerMessage(raw) }
                 }
                 // Keep sequence order: next action starts after this one
                 // has had time to land (text focus delay / swipe time).
@@ -517,6 +548,7 @@ class InternetRelayClient(
             }
           }
           onRemoteInputLog("Internet Batch -> ${actions.length()} actions")
+          sendAck(json, "executed")
         }
         "tap" -> {
           val x =
@@ -534,10 +566,10 @@ class InternetRelayClient(
             // swipe-cancel window (that only exists for canvas pointer
             // taps, where a drag may follow). This is the fast, accurate
             // path Muse should use: {"type":"tap","x":..,"y":..,"instant":true}
-            service.performTap(x, y)
+            service.performTap(x, y) { ok -> sendAck(json, if (ok) "executed" else "failed") }
             onRemoteInputLog("Internet Command Tap -> (${x.toInt()}, ${y.toInt()})")
           } else {
-            scheduleDelayedTap(x, y)
+            scheduleDelayedTap(x, y, json)
           }
         }
         "swipe" -> {
@@ -555,7 +587,9 @@ class InternetRelayClient(
           val x2 = json.optDouble("x2", 0.0).toFloat().coerceIn(0f, maxW)
           val y2 = json.optDouble("y2", 0.0).toFloat().coerceIn(0f, maxH)
           val duration = json.optLong("duration", 220L)
-          service.performSwipe(x1, y1, x2, y2, duration)
+          service.performSwipe(x1, y1, x2, y2, duration) { ok ->
+            sendAck(json, if (ok) "executed" else "failed")
+          }
           onRemoteInputLog(
             "Internet Swipe -> (${x1.toInt()},${y1.toInt()}) to (${x2.toInt()},${y2.toInt()})"
           )
@@ -563,9 +597,9 @@ class InternetRelayClient(
         "key" -> {
           // Nav keys execute immediately (no tap-style delay).
           val action = json.optString("action", "")
-          if (service.performNavAction(action)) {
-            onRemoteInputLog("Internet Button -> ${action.uppercase()}")
-          }
+          val ok = service.performNavAction(action)
+          if (ok) onRemoteInputLog("Internet Button -> ${action.uppercase()}")
+          sendAck(json, if (ok) "executed" else "failed")
         }
         "text" -> {
           // Command-based typing: whole string in one go (setText/paste),
@@ -573,16 +607,27 @@ class InternetRelayClient(
           // focuses the field fires first (tap delay is 90 ms).
           val text = json.optString("text", "").take(10_000)
           val mode = json.optString("mode", "insert")
-          if (text.isNotEmpty()) {
-            mainHandler.postDelayed({
+          if (text.isEmpty()) {
+            sendAck(json, "failed")
+          } else {
+            scheduleCommand(
+              json.optLong("delay_ms", TEXT_AFTER_TAP_DELAY_MS)
+                .coerceIn(0L, 5_000L)) {
               if (controlOwner == InternetRelayState.OWNER_MALA) {
                 logBlockedCommandThrottled()
-                return@postDelayed
+                sendAck(json, "blocked")
+                return@scheduleCommand
+              }
+              val exp = json.optLong("expires_at", 0L)
+              if (exp > 0L && System.currentTimeMillis() > exp) {
+                sendAck(json, "expired")
+                return@scheduleCommand
               }
               val svc = RemoteControlAccessibilityService.instance
               if (svc == null) {
                 onRemoteInputLog("Internet text ignored (Accessibility Off)")
-                return@postDelayed
+                sendAck(json, "failed")
+                return@scheduleCommand
               }
               val ok = svc.performTextInput(text, mode)
               // Log length only — never the content itself.
@@ -590,7 +635,8 @@ class InternetRelayClient(
                 if (ok) "Internet Text -> ${text.length} chars ($mode)"
                 else "Internet Text FAILED (${text.length} chars) — field focused hai?"
               )
-            }, json.optLong("delay_ms", TEXT_AFTER_TAP_DELAY_MS).coerceIn(0L, 5_000L))
+              sendAck(json, if (ok) "executed" else "failed")
+            }
           }
         }
       }
@@ -609,8 +655,9 @@ class InternetRelayClient(
     mutateState { it.copy(controlOwner = owner) }
     if (owner == previous) return
     if (owner == InternetRelayState.OWNER_MALA) {
-      // A tap queued just before takeover must not fire under Mala's hands.
+      // Anything queued just before takeover must not fire under Mala's hands.
       cancelPendingTaps()
+      cancelScheduledCommands()
       onRemoteInputLog("Takeover: Mala खुद चला रहे हैं — Muse रुका है")
     } else {
       onRemoteInputLog("Handback: control वापस Muse के पास")
@@ -630,7 +677,37 @@ class InternetRelayClient(
    * window the tap is cancelled (scrolling must not click). Each tap gets
    * its own runnable, so rapid double-taps both fire when no swipe follows.
    */
-  private fun scheduleDelayedTap(x: Float, y: Float) {
+  private fun sendAck(cmd: JSONObject, status: String) {
+    val id = cmd.optString("id", "")
+    if (id.isEmpty()) return
+    runCatching {
+      currentSocket?.send(
+        JSONObject()
+          .put("type", "cmd_ack")
+          .put("id", id)
+          .put("cmd", cmd.optString("type"))
+          .put("status", status)
+          .toString())
+    }
+  }
+
+  private fun scheduleCommand(delayMs: Long, block: () -> Unit) {
+    lateinit var runnable: Runnable
+    runnable = Runnable {
+      scheduledCommands.remove(runnable)
+      block()
+    }
+    scheduledCommands.add(runnable)
+    mainHandler.postDelayed(runnable, delayMs)
+  }
+
+  private fun cancelScheduledCommands() {
+    val copy = synchronized(scheduledCommands) { scheduledCommands.toList() }
+    scheduledCommands.clear()
+    copy.forEach { mainHandler.removeCallbacks(it) }
+  }
+
+  private fun scheduleDelayedTap(x: Float, y: Float, cmd: JSONObject) {
     val runnable =
       object : Runnable {
         override fun run() {
@@ -643,9 +720,12 @@ class InternetRelayClient(
           val service = RemoteControlAccessibilityService.instance
           if (service == null) {
             onRemoteInputLog("Internet input ignored (Accessibility Off)")
+            sendAck(cmd, "failed")
             return
           }
-          service.performTap(x, y)
+          service.performTap(x, y) { ok ->
+            sendAck(cmd, if (ok) "executed" else "failed")
+          }
           onRemoteInputLog("Internet Tap -> (${x.toInt()}, ${y.toInt()})")
         }
       }
@@ -673,6 +753,7 @@ class InternetRelayClient(
     reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
     stopPingLoop()
     cancelPendingTaps()
+    cancelScheduledCommands()
     synchronized(socketLock) {
       socketGeneration.incrementAndGet() // stale callbacks become no-ops
       val old = currentSocket
@@ -722,15 +803,19 @@ class InternetRelayClient(
   companion object {
     private const val PING_INTERVAL_MS = 2_000L
     private const val TAP_DELAY_MS = 90L
-    private const val TEXT_AFTER_TAP_DELAY_MS = 220L
+    private const val TEXT_AFTER_TAP_DELAY_MS = 60L
 
+    // Light by default (speed first): smaller + lower-quality frames drain
+    // fast and keep tap/text feedback quick. Sharp only on demand below.
     private val PROFILE_TIERS =
       listOf(
-        AdaptiveEncodeProfile(frameIntervalMs = 33L, jpegQuality = 65, encodeScale = 1.0f),
-        AdaptiveEncodeProfile(frameIntervalMs = 50L, jpegQuality = 58, encodeScale = 1.0f),
-        AdaptiveEncodeProfile(frameIntervalMs = 80L, jpegQuality = 50, encodeScale = 0.85f),
-        AdaptiveEncodeProfile(frameIntervalMs = 125L, jpegQuality = 42, encodeScale = 0.7f),
+        AdaptiveEncodeProfile(frameIntervalMs = 50L, jpegQuality = 52, encodeScale = 0.8f),
+        AdaptiveEncodeProfile(frameIntervalMs = 66L, jpegQuality = 46, encodeScale = 0.72f),
+        AdaptiveEncodeProfile(frameIntervalMs = 100L, jpegQuality = 40, encodeScale = 0.62f),
+        AdaptiveEncodeProfile(frameIntervalMs = 140L, jpegQuality = 34, encodeScale = 0.52f),
       )
+    private val SHARP_PROFILE =
+      AdaptiveEncodeProfile(frameIntervalMs = 40L, jpegQuality = 74, encodeScale = 1.0f)
 
     fun normalizeHttpBase(raw: String): String {
       val trimmed = raw.trim().trimEnd('/')
