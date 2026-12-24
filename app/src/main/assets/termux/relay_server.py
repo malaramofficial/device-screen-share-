@@ -26,7 +26,7 @@ control_states = {}
 
 AUDIO_PREFIX = b"TCAU"
 VIDEO_PREFIX = b"TCH1"
-VIDEO_QUEUE_MAX = 90
+VIDEO_QUEUE_MAX = 12  # ~0.4s at 30fps: drop stale video, never lag seconds
 AUDIO_QUEUE_MAX = 8
 CONTROL_LOG_MAX = 50
 BLOCKED_NOTICE_INTERVAL = 1.0  # seconds, per viewer
@@ -229,12 +229,20 @@ class _HostConn:
             except Exception:
                 _p = None
             if isinstance(_p, dict) and _p.get("type") in COMMAND_TYPES:
-                _exp = _p.get("expires_at")
-                if isinstance(_exp, (int, float)) and _now_ms() > _exp:
-                    _notify_viewers(self.room_id, json.dumps({
-                        "type": "cmd_ack", "id": _p.get("id"),
-                        "cmd": _p.get("type"), "status": "expired"}))
-                    continue
+                # Relay-clock deadline (stamped on receipt): viewer/phone
+                # clock skew can neither revive a stale tap nor kill a
+                # fresh one. Remaining TTL travels to the phone, which
+                # enforces it on its monotonic clock.
+                _exp = _p.get("_relay_deadline_ms", _p.get("expires_at"))
+                if isinstance(_exp, (int, float)):
+                    _remain = int(_exp - _now_ms())
+                    if _remain <= 0:
+                        _notify_viewers(self.room_id, json.dumps({
+                            "type": "cmd_ack", "id": _p.get("id"),
+                            "cmd": _p.get("type"), "status": "expired"}))
+                        continue
+                    _p["ttl_ms"] = _remain
+                    data = json.dumps(_p)
             try:
                 self.ws.send(data)
             except Exception:
@@ -466,6 +474,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     let ws = null;
     let cws = null; // priority command channel
     let videoDecoder = null, videoConfigured = false, needKey = true, lastVideoAt = 0;
+    let lastDrawnAt = Date.now(), lastKeyframeReqAt = 0, lastVideoRecoveryAt = 0;
     let devW = 1080, devH = 2400;
     let hasFrame = false;
     let hostOnline = false;
@@ -509,6 +518,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     }
 
     function noteFrameDrawn() {
+      lastDrawnAt = Date.now();
       const now = performance.now();
       frameTimestamps.push(now);
       frameTimestamps = frameTimestamps.filter((t) => now - t < 1000);
@@ -603,14 +613,23 @@ VIEWER_HTML = """<!DOCTYPE html>
 
     const ackBadge = document.getElementById("ackBadge");
     const pendingCmds = new Map();
+    const terminalCmds = new Set();
     let cmdSeq = 0;
     window.tcLastAck = null;
     function showAck(id, status) {
+      // A terminal ack is final: a late queued/expired duplicate (two
+      // channels race) must never overwrite a true "हो गया", and vice versa.
+      if (id && terminalCmds.has(id)) return;
+      if (id && status !== "queued") {
+        terminalCmds.add(id);
+        if (terminalCmds.size > 200) terminalCmds.delete(terminalCmds.values().next().value);
+      }
       ackBadge.textContent = status === "executed" ? "✓ हो गया"
         : status === "queued" ? "… भेजा"
         : status === "expired" ? "⌛ पुराना रद्द"
         : status === "blocked" ? "✋ रुका है"
-        : status === "failed" ? "✗ नहीं हुआ" : status;
+        : status === "failed" ? "✗ नहीं हुआ"
+        : status === "unknown" ? "… जवाब नहीं" : status;
       window.tcLastAck = { id, status, at: Date.now() };
     }
     function sendCmd(obj) {
@@ -622,13 +641,17 @@ VIEWER_HTML = """<!DOCTYPE html>
         // of landing late on a changed screen. No need to tap twice.
         obj.id = obj.id || `c${Date.now().toString(36)}-${++cmdSeq}`;
         obj.sent_at = Date.now();
-        obj.expires_at = obj.sent_at + 3000 +
-          (obj.type === "batch" ? 10000 : 0);
+        // Short TTL for gestures: a tap/swipe that cannot land within
+        // 1.5s is stale and must be cancelled, not land on a new screen.
+        obj.ttl_ms = obj.type === "batch" ? 10000
+          : obj.type === "text" ? 3000 : 1500;
+        obj.expires_at = obj.sent_at + obj.ttl_ms;
         pendingCmds.set(obj.id, obj.type);
         showAck(obj.id, "queued");
         setTimeout(() => {
-          if (pendingCmds.delete(obj.id)) showAck(obj.id, "expired");
-        }, obj.type === "batch" ? 13000 : 3500);
+          // No ack != expired: it may have executed. Say so honestly.
+          if (pendingCmds.delete(obj.id)) showAck(obj.id, "unknown");
+        }, obj.ttl_ms + 2500);
       }
       sock.send(JSON.stringify(obj));
       return obj.id || null;
@@ -825,6 +848,29 @@ VIEWER_HTML = """<!DOCTYPE html>
     })();
 
     // ---- H.264 WebCodecs (JPEG remains fallback) ----
+    function requestKeyframeThrottled() {
+      const now = Date.now();
+      if (now - lastKeyframeReqAt < 1000) return;
+      lastKeyframeReqAt = now;
+      sendCmd({ type: "request_keyframe" });
+      sendCmd({ type: "request_frame" }); // JPEG fallback paints meanwhile
+    }
+    // Black/frozen auto-recover: no drawn frame for 3s -> fresh keyframe;
+    // 8s -> reset decoder and reconnect (relay resends config+keyframe).
+    setInterval(() => {
+      if (!hostOnline) return;
+      const idle = Date.now() - lastDrawnAt;
+      if (idle > 8000 && Date.now() - lastVideoRecoveryAt > 8000) {
+        lastVideoRecoveryAt = Date.now();
+        needKey = true; videoConfigured = false;
+        if (videoDecoder) { try { videoDecoder.close(); } catch (_) {} videoDecoder = null; }
+        requestKeyframeThrottled();
+        try { if (ws) ws.close(); } catch (_) {}
+      } else if (idle > 3000) {
+        needKey = true;
+        requestKeyframeThrottled();
+      }
+    }, 1000);
     function setupDecoder(w, h) {
       if (!window.VideoDecoder) return false;
       try {
@@ -839,7 +885,7 @@ VIEWER_HTML = """<!DOCTYPE html>
               noteFrameDrawn();
             } finally { frame.close(); }
           },
-          error: () => { videoConfigured = false; needKey = true; sendCmd({type:"request_keyframe"}); }
+          error: () => { videoConfigured = false; needKey = true; requestKeyframeThrottled(); }
         });
         // No description => Annex-B bitstream.
         videoDecoder.configure({ codec: "avc1.42E01E", codedWidth: w, codedHeight: h, optimizeForLatency: true });
@@ -859,8 +905,13 @@ VIEWER_HTML = """<!DOCTYPE html>
         setupDecoder(w, h); needKey = true; return;
       }
       if (!videoConfigured && !setupDecoder(w, h)) return;
-      if (needKey && kind !== 1) { sendCmd({type:"request_keyframe"}); return; }
-      if (videoDecoder.decodeQueueSize > 8) { needKey = true; sendCmd({type:"request_keyframe"}); return; }
+      if (needKey && kind !== 1) { requestKeyframeThrottled(); return; }
+      if (videoDecoder.decodeQueueSize > 4) {
+        // Decoder is behind: flush stale frames instead of showing the
+        // past, then resume from a fresh keyframe.
+        try { videoDecoder.reset(); } catch (_) { videoConfigured = false; }
+        needKey = true; requestKeyframeThrottled(); return;
+      }
       try {
         videoDecoder.decode(new EncodedVideoChunk({
           type: kind === 1 ? "key" : "delta",
@@ -891,29 +942,32 @@ VIEWER_HTML = """<!DOCTYPE html>
       el.addEventListener("animationend", () => el.remove());
     }
 
-    // Tap is sent on pointerdown for instant response. If the finger then
-    // drags >12px, a swipe follows on pointerup and the host cancels the
-    // pending tap when the swipe arrives within 90ms.
+    // Decide tap vs swipe BEFORE sending anything: the old pointerdown
+    // tap fired after 90ms, so any real drag first clicked the app under
+    // the finger and the swipe landed on the wrong screen (drawer never
+    // opened). Now pointerup sends exactly one: swipe if dragged, else tap.
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       const pt = toDevice(e.clientX, e.clientY);
       startPt = { x: pt.x, y: pt.y, cx: e.clientX, cy: e.clientY, t: performance.now() };
       ripple(e.clientX, e.clientY);
-      sendCmd({ type: "tap", x: pt.x, y: pt.y });
     });
     canvas.addEventListener("pointerup", (e) => {
       if (!startPt) return;
       const dist = Math.hypot(e.clientX - startPt.cx, e.clientY - startPt.cy);
+      const end = toDevice(e.clientX, e.clientY);
       if (dist > 12) {
-        const end = toDevice(e.clientX, e.clientY);
         sendCmd({
           type: "swipe",
           x1: startPt.x, y1: startPt.y, x2: end.x, y2: end.y,
-          duration: Math.max(120, Math.min(1200, Math.round(performance.now() - startPt.t)))
+          // Fast fling (drawer/scroll needs velocity, not a slow drag).
+          duration: Math.max(180, Math.min(450, Math.round(performance.now() - startPt.t)))
         });
-        ripple(e.clientX, e.clientY);
+      } else {
+        sendCmd({ type: "tap", x: end.x, y: end.y, instant: true });
       }
+      ripple(e.clientX, e.clientY);
       startPt = null;
     });
     canvas.addEventListener("pointercancel", () => { startPt = null; });
@@ -947,8 +1001,8 @@ VIEWER_HTML = """<!DOCTYPE html>
     // on the cast image, no per-key typing. Coordinates are DEVICE pixels
     // (same space as the meta width/height), not canvas CSS pixels.
     window.tcTap = (x, y) => sendCmd({ type: "tap", x: Math.round(x), y: Math.round(y), instant: true });
-    window.tcSwipe = (x1, y1, x2, y2, duration = 250) =>
-      sendCmd({ type: "swipe", x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), duration });
+    window.tcSwipe = (x1, y1, x2, y2, duration = 300) =>
+      sendCmd({ type: "swipe", x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), duration: Math.max(180, Math.min(600, duration)) });
     window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode, delay_ms: 0 });
     window.tcKey = (action) => sendCmd({ type: "key", action });
     // Batch: whole sequence in ONE command, phone executes back-to-back.
@@ -1170,13 +1224,10 @@ def ws_viewer(ws, room_id):
                     elif mtype in COMMAND_TYPES:
                         # Immediate ack so the viewer never re-taps while
                         # waiting; stale commands expire here, not on phone.
-                        _exp = parsed.get("expires_at")
-                        if isinstance(_exp, (int, float)) \
-                                and _now_ms() > _exp:
-                            conn.enqueue_control(json.dumps({
-                                "type": "cmd_ack", "id": parsed.get("id"),
-                                "cmd": mtype, "status": "expired"}))
-                            continue
+                        _ttl = parsed.get("ttl_ms")
+                        _ttl = int(_ttl) if isinstance(_ttl, (int, float)) else COMMAND_TTL_MS
+                        parsed["_relay_deadline_ms"] = _now_ms() + max(200, min(_ttl, 15000))
+                        cmd = json.dumps(parsed)
                         with rooms_lock:
                             owner = _control_state_locked(room_id)["owner"]
                             _has_host = room_id in host_conns
@@ -1275,10 +1326,10 @@ def ws_viewer_control(ws, room_id):
                     if mtype == "handback":
                         _set_owner(room_id, "muse"); continue
                     if mtype in COMMAND_TYPES:
-                        _exp = parsed.get("expires_at")
-                        if isinstance(_exp, (int, float)) and _now_ms() > _exp:
-                            conn.enqueue_control(json.dumps({"type": "cmd_ack", "id": parsed.get("id"), "cmd": mtype, "status": "expired"}))
-                            continue
+                        _ttl = parsed.get("ttl_ms")
+                        _ttl = int(_ttl) if isinstance(_ttl, (int, float)) else COMMAND_TTL_MS
+                        parsed["_relay_deadline_ms"] = _now_ms() + max(200, min(_ttl, 15000))
+                        cmd = json.dumps(parsed)
                         with rooms_lock:
                             owner = _control_state_locked(room_id)["owner"]
                             _has_host = room_id in host_conns or room_id in host_control_conns

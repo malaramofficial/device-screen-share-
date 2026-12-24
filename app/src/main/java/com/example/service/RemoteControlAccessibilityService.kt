@@ -48,16 +48,31 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     val path = Path().apply { moveTo(safeX, safeY) }
     val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    mainHandler.post {
-      val cb =
-        if (onDone == null) null
-        else object : GestureResultCallback() {
-          override fun onCompleted(g: GestureDescription?) { onDone(true) }
-          override fun onCancelled(g: GestureDescription?) { onDone(false) }
-        }
-      if (!dispatchGesture(gesture, cb, mainHandler)) onDone?.invoke(false)
-    }
+    dispatchWithTimeout(gesture, onDone)
     return true
+  }
+
+  /** Ack exactly once, and only on real completion/cancellation. If the
+   * system never calls back, report failure after 1.5s instead of leaving
+   * the viewer guessing (or falsely showing success). */
+  private fun dispatchWithTimeout(
+    gesture: GestureDescription,
+    onDone: ((Boolean) -> Unit)?,
+  ) {
+    mainHandler.post {
+      if (onDone == null) {
+        dispatchGesture(gesture, null, mainHandler)
+        return@post
+      }
+      val done = java.util.concurrent.atomic.AtomicBoolean(false)
+      fun finish(ok: Boolean) { if (done.compareAndSet(false, true)) onDone(ok) }
+      val cb = object : GestureResultCallback() {
+        override fun onCompleted(g: GestureDescription?) { finish(true) }
+        override fun onCancelled(g: GestureDescription?) { finish(false) }
+      }
+      mainHandler.postDelayed({ finish(false) }, 1500L)
+      if (!dispatchGesture(gesture, cb, mainHandler)) finish(false)
+    }
   }
 
   fun performSwipe(
@@ -68,23 +83,26 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     durationMs: Long,
     onDone: ((Boolean) -> Unit)? = null,
   ): Boolean {
-    val path =
-      Path().apply {
-        moveTo(x1.coerceAtLeast(0f), y1.coerceAtLeast(0f))
-        lineTo(x2.coerceAtLeast(0f), y2.coerceAtLeast(0f))
+    val sx = x1.coerceAtLeast(0f); val sy = y1.coerceAtLeast(0f)
+    val ex = x2.coerceAtLeast(0f); val ey = y2.coerceAtLeast(0f)
+    // Multi-point path with ease-out: launchers treat a single slow
+    // segment as a drag, not a fling, so the app drawer never opened.
+    val path = Path().apply {
+      moveTo(sx, sy)
+      val steps = 12
+      for (i in 1..steps) {
+        val t = i.toFloat() / steps
+        val e = 1f - (1f - t) * (1f - t) // ease-out, fast start
+        lineTo(sx + (ex - sx) * e, sy + (ey - sy) * e)
       }
-    val safeDuration = durationMs.coerceIn(80L, 1800L)
+    }
+    val dist = kotlin.math.hypot(ex - sx, ey - sy)
+    // Long swipe = fling: cap duration so velocity opens drawer/scrolls.
+    val cap = if (dist > 300f) 450L else 700L
+    val safeDuration = durationMs.coerceIn(180L, cap)
     val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    mainHandler.post {
-      val cb =
-        if (onDone == null) null
-        else object : GestureResultCallback() {
-          override fun onCompleted(g: GestureDescription?) { onDone(true) }
-          override fun onCancelled(g: GestureDescription?) { onDone(false) }
-        }
-      if (!dispatchGesture(gesture, cb, mainHandler)) onDone?.invoke(false)
-    }
+    dispatchWithTimeout(gesture, onDone)
     return true
   }
 

@@ -486,10 +486,11 @@ class InternetRelayClient(
 
   // ---- Receiving -----------------------------------------------------------
 
-  private fun handleServerMessage(raw: String) {
+  private fun handleServerMessage(raw: String, onTerminal: ((String) -> Unit)? = null) {
     try {
       val json = JSONObject(raw)
       val type = json.optString("type")
+      fun ack(status: String) { sendAck(json, status); onTerminal?.invoke(status) }
       when (type) {
         "pong" -> {
           handlePong(json)
@@ -526,16 +527,28 @@ class InternetRelayClient(
           // Mala has taken over, but never execute one that somehow arrives.
           if (controlOwner == InternetRelayState.OWNER_MALA) {
             logBlockedCommandThrottled()
-            sendAck(json, "blocked")
+            ack( "blocked")
             return
           }
           // Stale expiry on the phone too (relay already checks): a command
           // older than its deadline must not land on a changed screen.
-          val expiresAt = json.optLong("expires_at", 0L)
-          if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
-            sendAck(json, "expired")
-            return
+          // Monotonic deadline from relay-stamped remaining TTL: wall
+          // clock skew between viewer/relay/phone cannot revive stale
+          // commands. Old clients without ttl_ms fall back to expires_at.
+          val ttlMs = json.optLong("ttl_ms", 0L)
+          if (ttlMs > 0L) {
+            if (!json.has("_deadline_elapsed")) {
+              json.put("_deadline_elapsed",
+                SystemClock.elapsedRealtime() + ttlMs)
+            }
+          } else {
+            val expiresAt = json.optLong("expires_at", 0L)
+            if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
+              ack( "expired")
+              return
+            }
           }
+          if (isExpired(json)) { ack( "expired"); return }
         }
         else -> return // unknown message type; ignore
       }
@@ -543,7 +556,7 @@ class InternetRelayClient(
       val service = RemoteControlAccessibilityService.instance
       if (service == null) {
         onRemoteInputLog("Internet input ignored (Accessibility Off)")
-        sendAck(json, "failed")
+        ack( "failed")
         return
       }
 
@@ -559,7 +572,23 @@ class InternetRelayClient(
           // Taps default to instant inside a batch; text defaults to a
           // short 90 ms focus delay (tap gesture is ~45 ms). Each action
           // re-checks takeover when it fires.
-          val actions = json.optJSONArray("actions") ?: return
+          val actions = json.optJSONArray("actions")
+          if (actions == null || actions.length() == 0) { ack("failed"); return }
+          // Batch ack only after EVERY step truly finishes; any failure
+          // makes the batch failed. (Was: immediate false "executed".)
+          val total = (0 until actions.length().coerceAtMost(50)).count {
+            actions.optJSONObject(it)?.optString("type") in
+              listOf("tap", "swipe", "key", "text")
+          }
+          if (total == 0) { ack("failed"); return }
+          val remaining = java.util.concurrent.atomic.AtomicInteger(total)
+          val anyFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+          fun stepDone(status: String) {
+            if (status != "executed") anyFailed.set(true)
+            if (remaining.decrementAndGet() == 0) {
+              ack(if (anyFailed.get()) "failed" else "executed")
+            }
+          }
           var offsetMs = 0L
           for (i in 0 until actions.length().coerceAtMost(50)) {
             val action = actions.optJSONObject(i) ?: continue
@@ -575,15 +604,22 @@ class InternetRelayClient(
                 if (!action.has("id")) {
                   action.put("id", "${json.optString("id", "batch")}:$i")
                 }
+                action.put("_batch_parent", true)
                 val at = offsetMs
-                // Each step expires 3 s after its own scheduled time.
-                action.put(
-                  "expires_at", System.currentTimeMillis() + at + 3_000L)
+                // Each step expires 1.5 s after its own scheduled time,
+                // bounded by the batch's own monotonic deadline.
+                action.put("ttl_ms", at + 1_500L)
+                val batchDeadline = json.optLong("_deadline_elapsed", 0L)
+                if (batchDeadline > 0L) {
+                  action.put("_deadline_elapsed",
+                    minOf(batchDeadline,
+                      SystemClock.elapsedRealtime() + at + 1_500L))
+                }
                 val raw = action.toString()
                 if (at <= 0L) {
-                  handleServerMessage(raw)
+                  handleServerMessage(raw) { stepDone(it) }
                 } else {
-                  scheduleCommand(at) { handleServerMessage(raw) }
+                  scheduleCommand(at) { handleServerMessage(raw) { stepDone(it) } }
                 }
                 // Keep sequence order: next action starts after this one
                 // has had time to land (text focus delay / swipe time).
@@ -597,7 +633,7 @@ class InternetRelayClient(
             }
           }
           onRemoteInputLog("Internet Batch -> ${actions.length()} actions")
-          sendAck(json, "executed")
+          ack( "executed")
         }
         "tap" -> {
           val x =
@@ -615,10 +651,10 @@ class InternetRelayClient(
             // swipe-cancel window (that only exists for canvas pointer
             // taps, where a drag may follow). This is the fast, accurate
             // path Muse should use: {"type":"tap","x":..,"y":..,"instant":true}
-            service.performTap(x, y) { ok -> sendAck(json, if (ok) "executed" else "failed") }
+            service.performTap(x, y) { ok -> ack( if (ok) "executed" else "failed") }
             onRemoteInputLog("Internet Command Tap -> (${x.toInt()}, ${y.toInt()})")
           } else {
-            scheduleDelayedTap(x, y, json)
+            scheduleDelayedTap(x, y, json, onTerminal)
           }
         }
         "swipe" -> {
@@ -637,7 +673,7 @@ class InternetRelayClient(
           val y2 = json.optDouble("y2", 0.0).toFloat().coerceIn(0f, maxH)
           val duration = json.optLong("duration", 220L)
           service.performSwipe(x1, y1, x2, y2, duration) { ok ->
-            sendAck(json, if (ok) "executed" else "failed")
+            ack( if (ok) "executed" else "failed")
           }
           onRemoteInputLog(
             "Internet Swipe -> (${x1.toInt()},${y1.toInt()}) to (${x2.toInt()},${y2.toInt()})"
@@ -648,7 +684,7 @@ class InternetRelayClient(
           val action = json.optString("action", "")
           val ok = service.performNavAction(action)
           if (ok) onRemoteInputLog("Internet Button -> ${action.uppercase()}")
-          sendAck(json, if (ok) "executed" else "failed")
+          ack( if (ok) "executed" else "failed")
         }
         "text" -> {
           // Command-based typing: whole string in one go (setText/paste),
@@ -657,25 +693,24 @@ class InternetRelayClient(
           val text = json.optString("text", "").take(10_000)
           val mode = json.optString("mode", "insert")
           if (text.isEmpty()) {
-            sendAck(json, "failed")
+            ack( "failed")
           } else {
             scheduleCommand(
               json.optLong("delay_ms", TEXT_AFTER_TAP_DELAY_MS)
                 .coerceIn(0L, 5_000L)) {
               if (controlOwner == InternetRelayState.OWNER_MALA) {
                 logBlockedCommandThrottled()
-                sendAck(json, "blocked")
+                ack( "blocked")
                 return@scheduleCommand
               }
-              val exp = json.optLong("expires_at", 0L)
-              if (exp > 0L && System.currentTimeMillis() > exp) {
-                sendAck(json, "expired")
+              if (isExpired(json)) {
+                ack( "expired")
                 return@scheduleCommand
               }
               val svc = RemoteControlAccessibilityService.instance
               if (svc == null) {
                 onRemoteInputLog("Internet text ignored (Accessibility Off)")
-                sendAck(json, "failed")
+                ack( "failed")
                 return@scheduleCommand
               }
               val ok = svc.performTextInput(text, mode)
@@ -684,7 +719,7 @@ class InternetRelayClient(
                 if (ok) "Internet Text -> ${text.length} chars ($mode)"
                 else "Internet Text FAILED (${text.length} chars) — field focused hai?"
               )
-              sendAck(json, if (ok) "executed" else "failed")
+              ack( if (ok) "executed" else "failed")
             }
           }
         }
@@ -726,7 +761,15 @@ class InternetRelayClient(
    * window the tap is cancelled (scrolling must not click). Each tap gets
    * its own runnable, so rapid double-taps both fire when no swipe follows.
    */
+  private fun isExpired(cmd: JSONObject): Boolean {
+    val deadline = cmd.optLong("_deadline_elapsed", 0L)
+    return deadline > 0L && SystemClock.elapsedRealtime() > deadline
+  }
+
   private fun sendAck(cmd: JSONObject, status: String) {
+    // Batch sub-actions report through the batch ack only, so the badge
+    // never shows "हो गया" for step 1 while later steps still run/fail.
+    if (cmd.has("_batch_parent")) return
     val id = cmd.optString("id", "")
     if (id.isEmpty()) return
     runCatching {
@@ -756,7 +799,10 @@ class InternetRelayClient(
     copy.forEach { mainHandler.removeCallbacks(it) }
   }
 
-  private fun scheduleDelayedTap(x: Float, y: Float, cmd: JSONObject) {
+  private fun scheduleDelayedTap(
+    x: Float, y: Float, cmd: JSONObject,
+    onTerminal: ((String) -> Unit)? = null,
+  ) {
     val runnable =
       object : Runnable {
         override fun run() {
@@ -764,16 +810,22 @@ class InternetRelayClient(
           // Re-check at fire time: takeover/reconnect may have raced the cancel.
           if (controlOwner == InternetRelayState.OWNER_MALA) {
             logBlockedCommandThrottled()
+            sendAck(cmd, "blocked"); onTerminal?.invoke("blocked")
+            return
+          }
+          if (isExpired(cmd)) {
+            sendAck(cmd, "expired"); onTerminal?.invoke("expired")
             return
           }
           val service = RemoteControlAccessibilityService.instance
           if (service == null) {
             onRemoteInputLog("Internet input ignored (Accessibility Off)")
-            sendAck(cmd, "failed")
+            sendAck(cmd, "failed"); onTerminal?.invoke("failed")
             return
           }
           service.performTap(x, y) { ok ->
-            sendAck(cmd, if (ok) "executed" else "failed")
+            val st = if (ok) "executed" else "failed"
+            sendAck(cmd, st); onTerminal?.invoke(st)
           }
           onRemoteInputLog("Internet Tap -> (${x.toInt()}, ${y.toInt()})")
         }
