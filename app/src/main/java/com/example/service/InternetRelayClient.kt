@@ -74,6 +74,11 @@ class InternetRelayClient(
   private val active = AtomicBoolean(false)
 
   @Volatile private var currentSocket: WebSocket? = null
+  // Separate priority command channel: tap/text/ack/ping never queue
+  // behind video frames on the main socket.
+  @Volatile private var controlSocket: WebSocket? = null
+  @Volatile private var onKeyframeRequested: (() -> Unit)? = null
+  fun setKeyframeRequestHandler(h: () -> Unit) { onKeyframeRequested = h }
   @Volatile private var currentBaseUrl: String = ""
   @Volatile private var currentRoomId: String = ""
   @Volatile private var deviceWidth: Int = 1080
@@ -280,6 +285,7 @@ class InternetRelayClient(
                 }
               }
               startPingLoop(generation)
+              openControlSocket(generation)
               onFrameRequested()
             }
 
@@ -345,6 +351,7 @@ class InternetRelayClient(
       if (currentSocket === webSocket) currentSocket = null
     }
     stopPingLoop()
+    runCatching { controlSocket?.cancel() }; controlSocket = null
     cancelPendingTaps()
     cancelScheduledCommands()
     rttMs = -1L // stale RTT must not drive the profile after reconnect
@@ -421,6 +428,43 @@ class InternetRelayClient(
    * the next capture (33-125 ms later) is fresher anyway. Returns true if
    * the frame was handed to OkHttp.
    */
+  private fun openControlSocket(generation: Int) {
+    runCatching { controlSocket?.cancel() }
+    val wsBase = when {
+      currentBaseUrl.startsWith("https://") -> "wss://" + currentBaseUrl.removePrefix("https://")
+      currentBaseUrl.startsWith("http://") -> "ws://" + currentBaseUrl.removePrefix("http://")
+      else -> "wss://$currentBaseUrl"
+    }
+    val req = Request.Builder().url("$wsBase/ws/host-control/$currentRoomId").build()
+    controlSocket = client.newWebSocket(req, object : WebSocketListener() {
+      override fun onOpen(webSocket: WebSocket, response: Response) {
+        if (generation != socketGeneration.get()) { runCatching { webSocket.cancel() }; return }
+        webSocket.send(JSONObject().put("type","control_hello").put("width",deviceWidth).put("height",deviceHeight).toString())
+      }
+      override fun onMessage(webSocket: WebSocket, text: String) {
+        if (generation != socketGeneration.get()) return
+        handleServerMessage(text)
+      }
+      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        // Control channel is best-effort: commands fall back to main socket.
+        if (controlSocket === webSocket) controlSocket = null
+      }
+      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+        if (controlSocket === webSocket) controlSocket = null
+      }
+    })
+  }
+
+  /** H.264 packet (TCH1...). Drop delta frames when queue backs up; key/config always try. */
+  fun sendVideoPacket(packet: ByteArray): Boolean {
+    val ws = currentSocket ?: return false
+    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return false
+    val kind = if (packet.size > 4) packet[4].toInt() else 0
+    if (kind == 0 && ws.queueSize() > 256_000L) return false
+    if (ws.queueSize() > 2_000_000L) return false
+    return ws.send(packet.toByteString(0, packet.size))
+  }
+
   fun sendFrame(jpegBytes: ByteArray, width: Int, height: Int): Boolean {
     deviceWidth = width
     deviceHeight = height
@@ -463,6 +507,11 @@ class InternetRelayClient(
         }
         "request_frame" -> {
           onFrameRequested()
+          onKeyframeRequested?.invoke()
+          return
+        }
+        "request_keyframe" -> {
+          onKeyframeRequested?.invoke()
           return
         }
         "frame_quality" -> {
@@ -681,7 +730,7 @@ class InternetRelayClient(
     val id = cmd.optString("id", "")
     if (id.isEmpty()) return
     runCatching {
-      currentSocket?.send(
+      (controlSocket ?: currentSocket)?.send(
         JSONObject()
           .put("type", "cmd_ack")
           .put("id", id)
@@ -749,6 +798,7 @@ class InternetRelayClient(
     error: String? = null,
   ) {
     active.set(false)
+    runCatching { controlSocket?.cancel() }; controlSocket = null
     reconnectGeneration.incrementAndGet()
     reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
     stopPingLoop()

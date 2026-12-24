@@ -52,6 +52,9 @@ class ScreenCastService : Service() {
 
   private var mediaProjection: MediaProjection? = null
   private var virtualDisplay: VirtualDisplay? = null
+  private var h264Display: VirtualDisplay? = null
+  private var h264Encoder: H264ScreenEncoder? = null
+  @Volatile private var h264Active = false
   private var imageReader: ImageReader? = null
   private var captureThread: HandlerThread? = null
   private var captureHandler: Handler? = null
@@ -306,7 +309,10 @@ class ScreenCastService : Service() {
           // viewers are actually watching, otherwise the local default.
           // (Was a fixed 75 ms ≈ 13 FPS cap regardless of link quality.)
           val profile = currentEncodeProfile(relay)
-          if (now - lastEncodedMs < profile.frameIntervalMs && lastJpegBytes != null) {
+          // H.264 carries live video; JPEG is only fallback/local, so
+          // encode it at ~2 FPS to save CPU/bandwidth for commands.
+          val interval = if (h264Active) maxOf(profile.frameIntervalMs, 500L) else profile.frameIntervalMs
+          if (now - lastEncodedMs < interval && lastJpegBytes != null) {
             return@setOnImageAvailableListener
           }
           lastEncodedMs = now
@@ -340,6 +346,26 @@ class ScreenCastService : Service() {
         null,
         handler,
       )
+
+    // H.264 hardware path: second VirtualDisplay straight into MediaCodec.
+    // JPEG ImageReader above stays as fallback (local server + old viewers).
+    run {
+      val vScale = (540f / physicalWidth.coerceAtLeast(1)).coerceAtMost(0.75f)
+      val vw = ((physicalWidth * vScale).toInt().coerceAtLeast(240) / 2) * 2
+      val vh = ((physicalHeight * vScale).toInt().coerceAtLeast(320) / 2) * 2
+      val enc = H264ScreenEncoder(vw, vh,
+        onPacket = { pkt -> relay.sendVideoPacket(pkt) },
+        onError = { msg -> h264Active = false; _hostState.update { it.copy(errorMessage = "H264 off, JPEG fallback: $msg") } })
+      val surf = enc.start()
+      if (surf != null) {
+        h264Encoder = enc
+        h264Active = true
+        relay.setKeyframeRequestHandler { enc.requestKeyframe() }
+        h264Display = projection.createVirtualDisplay(
+          "TermuxCastH264", vw, vh, densityDpi,
+          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surf, null, handler)
+      }
+    }
 
     _hostState.update {
       it.copy(
@@ -463,6 +489,11 @@ class ScreenCastService : Service() {
     captureHandler?.removeCallbacks(keepaliveRunnable)
     runCatching { audioStreamer?.stop() }
     audioStreamer = null
+    runCatching { h264Display?.release() }
+    h264Display = null
+    runCatching { h264Encoder?.stop() }
+    h264Encoder = null
+    h264Active = false
     runCatching { virtualDisplay?.release() }
     virtualDisplay = null
     runCatching { imageReader?.close() }

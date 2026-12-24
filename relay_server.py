@@ -16,11 +16,17 @@ host_conns = {}                    # room_id -> _HostConn (current host only)
 viewer_conns = defaultdict(set)    # room_id -> set(_ViewerConn)
 latest_meta = {}                   # room_id -> {"width": int, "height": int}
 latest_frame = {}                  # room_id -> bytes (last JPEG frame)
+latest_video_config = {}           # room_id -> TCH1 config packet
+latest_video_key = {}              # room_id -> TCH1 keyframe packet
+host_control_conns = {}            # room_id -> _HostConn (priority commands)
+viewer_control_conns = defaultdict(set)  # room_id -> set(_ViewerConn)
 # room_id -> {"owner": "muse"|"mala", "since": epoch_ms,
 #             "log": [{"owner": ..., "since": epoch_ms}, ...]} (last ~50)
 control_states = {}
 
 AUDIO_PREFIX = b"TCAU"
+VIDEO_PREFIX = b"TCH1"
+VIDEO_QUEUE_MAX = 90
 AUDIO_QUEUE_MAX = 8
 CONTROL_LOG_MAX = 50
 BLOCKED_NOTICE_INTERVAL = 1.0  # seconds, per viewer
@@ -89,6 +95,7 @@ class _ViewerConn:
         self.cond = threading.Condition()
         self.control_q = deque()
         self.audio_q = deque()
+        self.video_q = deque()
         self.frame = None
         self.closed = False
         self.cleaned = False
@@ -114,6 +121,19 @@ class _ViewerConn:
             self.frame = data  # overwrite stale unsent frame
             self.cond.notify()
 
+    def enqueue_video(self, data):
+        kind = data[4] if len(data) > 4 else 0
+        with self.cond:
+            if self.closed:
+                return
+            if len(self.video_q) >= VIDEO_QUEUE_MAX:
+                # Viewer too slow: drop everything until next keyframe.
+                self.video_q.clear()
+                if kind == 0:
+                    return
+            self.video_q.append(data)
+            self.cond.notify()
+
     def enqueue_audio(self, data):
         with self.cond:
             if self.closed:
@@ -136,12 +156,14 @@ class _ViewerConn:
         while True:
             with self.cond:
                 while (not self.closed and not self.control_q
-                       and not self.audio_q and self.frame is None):
+                       and not self.video_q and not self.audio_q and self.frame is None):
                     self.cond.wait()
                 if self.closed:
                     return
                 if self.control_q:
                     data = self.control_q.popleft()
+                elif self.video_q:
+                    data = self.video_q.popleft()
                 elif self.audio_q:
                     data = self.audio_q.popleft()
                 else:
@@ -224,14 +246,14 @@ class _HostConn:
 
 def _notify_viewers(room_id, msg):
     with rooms_lock:
-        viewers = list(viewer_conns[room_id])
+        viewers = list(viewer_control_conns[room_id]) or list(viewer_conns[room_id])
     for v in viewers:
         v.enqueue_control(msg)
 
 
 def _notify_host(room_id, msg):
     with rooms_lock:
-        host = host_conns.get(room_id)
+        host = host_control_conns.get(room_id) or host_conns.get(room_id)
     if host is not None:
         host.enqueue_control(msg)
 
@@ -442,6 +464,8 @@ VIEWER_HTML = """<!DOCTYPE html>
     const takeoverBtn = document.getElementById("takeoverBtn");
 
     let ws = null;
+    let cws = null; // priority command channel
+    let videoDecoder = null, videoConfigured = false, needKey = true, lastVideoAt = 0;
     let devW = 1080, devH = 2400;
     let hasFrame = false;
     let hostOnline = false;
@@ -590,7 +614,8 @@ VIEWER_HTML = """<!DOCTYPE html>
       window.tcLastAck = { id, status, at: Date.now() };
     }
     function sendCmd(obj) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return null;
+      const sock = (cws && cws.readyState === WebSocket.OPEN) ? cws : ws;
+      if (!sock || sock.readyState !== WebSocket.OPEN) return null;
       if (["tap","swipe","key","text","batch"].includes(obj.type)) {
         // Every command carries an id + expiry: relay acks at once, phone
         // acks on execution, and anything older than 3s is dropped instead
@@ -605,7 +630,7 @@ VIEWER_HTML = """<!DOCTYPE html>
           if (pendingCmds.delete(obj.id)) showAck(obj.id, "expired");
         }, obj.type === "batch" ? 13000 : 3500);
       }
-      ws.send(JSON.stringify(obj));
+      sock.send(JSON.stringify(obj));
       return obj.id || null;
     }
     document.getElementById("sharpBtn").addEventListener("click", () =>
@@ -766,11 +791,85 @@ VIEWER_HTML = """<!DOCTYPE html>
           playAudioPacket(packet);
           return;
         }
+        if (packet && packet.byteLength >= 4 &&
+            new Uint8Array(packet, 0, 4).every((v, i) => v === [0x54, 0x43, 0x48, 0x31][i])) {
+          handleVideoPacket(packet);
+          return;
+        }
+        if (Date.now() - lastVideoAt < 2000) return; // H.264 live, skip JPEG
         const blob = ev.data instanceof Blob ? ev.data : new Blob([ev.data], { type: "image/jpeg" });
         drawBlobFrame(blob);
       };
     }
     connect();
+    (function connectControl(){
+      try {
+        cws = new WebSocket(`${proto}//${location.host}/ws/viewer-control/${encodeURIComponent(roomId)}`);
+        cws.onmessage = (ev) => {
+          lastMsgAt = Date.now();
+          if (typeof ev.data !== "string") return;
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "pong" && typeof msg.t === "number") {
+              const rtt = Math.max(0, Date.now() - msg.t);
+              rttEma = rttEma === null ? rtt : Math.round(rttEma * 0.5 + rtt * 0.5);
+              latencyBadge.textContent = `${rttEma} ms`;
+            }
+            if (msg.type === "control_state") applyControlState(msg.owner);
+            if (msg.type === "cmd_ack") { if (msg.status !== "queued") pendingCmds.delete(msg.id); showAck(msg.id, msg.status); }
+          } catch (_) {}
+        };
+        cws.onclose = () => { cws = null; setTimeout(connectControl, 2000); };
+        cws.onerror = () => { try { cws.close(); } catch (_) {} };
+      } catch (_) { setTimeout(connectControl, 3000); }
+    })();
+
+    // ---- H.264 WebCodecs (JPEG remains fallback) ----
+    function setupDecoder(w, h) {
+      if (!window.VideoDecoder) return false;
+      try {
+        if (videoDecoder) { try { videoDecoder.close(); } catch(_){} }
+        videoDecoder = new VideoDecoder({
+          output: (frame) => {
+            try {
+              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+              }
+              ctx.drawImage(frame, 0, 0);
+              noteFrameDrawn();
+            } finally { frame.close(); }
+          },
+          error: () => { videoConfigured = false; needKey = true; sendCmd({type:"request_keyframe"}); }
+        });
+        // No description => Annex-B bitstream.
+        videoDecoder.configure({ codec: "avc1.42E01E", codedWidth: w, codedHeight: h, optimizeForLatency: true });
+        videoConfigured = true;
+        return true;
+      } catch (_) { videoConfigured = false; return false; }
+    }
+    function handleVideoPacket(buf) {
+      if (buf.byteLength < 17) return;
+      const v = new DataView(buf);
+      const kind = v.getUint8(4);
+      const pts = Number(v.getBigInt64(5, true));
+      const w = v.getUint16(13, true), h = v.getUint16(15, true);
+      const data = new Uint8Array(buf, 17);
+      lastVideoAt = Date.now();
+      if (kind === 2) { // config SPS/PPS: (re)configure, wait key
+        setupDecoder(w, h); needKey = true; return;
+      }
+      if (!videoConfigured && !setupDecoder(w, h)) return;
+      if (needKey && kind !== 1) { sendCmd({type:"request_keyframe"}); return; }
+      if (videoDecoder.decodeQueueSize > 8) { needKey = true; sendCmd({type:"request_keyframe"}); return; }
+      try {
+        videoDecoder.decode(new EncodedVideoChunk({
+          type: kind === 1 ? "key" : "delta",
+          timestamp: pts > 0 ? pts : performance.now() * 1000,
+          data
+        }));
+        if (kind === 1) needKey = false;
+      } catch (_) { needKey = true; videoConfigured = false; }
+    }
 
     // Canvas CSS keeps the device aspect ratio (max-width/height, auto),
     // so its bounding rect is exactly the displayed screen at any size:
@@ -957,13 +1056,25 @@ def _handle_ws_host(ws, room_id):
                         latest_meta[room_id] = {
                             "width": parsed["width"],
                             "height": parsed["height"]}
-                for v in viewers:
-                    v.enqueue_control(msg)
+                if isinstance(parsed, dict) and parsed.get("type") in ("cmd_ack", "pong"):
+                    _notify_viewers(room_id, msg)
+                else:
+                    for v in viewers:
+                        v.enqueue_control(msg)
             elif isinstance(msg, (bytes, bytearray)):
                 data = bytes(msg)
                 if data[:4] == AUDIO_PREFIX:
                     for v in viewers:
                         v.enqueue_audio(data)
+                elif data[:4] == VIDEO_PREFIX:
+                    kind = data[4] if len(data) > 4 else 0
+                    with rooms_lock:
+                        if kind == 2:
+                            latest_video_config[room_id] = data
+                        elif kind == 1:
+                            latest_video_key[room_id] = data
+                    for v in viewers:
+                        v.enqueue_video(data)
                 else:
                     # Cache only JPEG screen frames, never audio packets.
                     with rooms_lock:
@@ -1015,10 +1126,18 @@ def ws_viewer(ws, room_id):
         {"type": "host_online" if host is not None else "host_offline"}))
     if cached_frame:
         conn.enqueue_frame(cached_frame)
+    with rooms_lock:
+        _cfg = latest_video_config.get(room_id)
+        _key = latest_video_key.get(room_id)
+    if _cfg:
+        conn.enqueue_video(_cfg)
+    if _key:
+        conn.enqueue_video(_key)
     if host is not None:
         host.enqueue_control(
             json.dumps({"type": "viewer_count", "count": count}))
         host.enqueue_control(json.dumps({"type": "request_frame"}))
+        host.enqueue_control(json.dumps({"type": "request_keyframe"}))
 
     try:
         while True:
@@ -1078,12 +1197,102 @@ def ws_viewer(ws, room_id):
                                     {"type": "control_blocked"}))
                             continue
             with rooms_lock:
-                host = host_conns.get(room_id)
+                host = host_control_conns.get(room_id) or host_conns.get(room_id)
             if host is not None:
                 host.enqueue_control(cmd)  # never blocks this viewer
     finally:
         _cleanup_viewer(conn)
         conn.close_socket()
+
+
+@sock.route("/ws/host-control/<room_id>")
+def ws_host_control(ws, room_id):
+    conn = _HostConn(ws, room_id)
+    conn.start()
+    with rooms_lock:
+        old = host_control_conns.get(room_id)
+        host_control_conns[room_id] = conn
+        control_msg = json.dumps(_control_msg_locked(room_id))
+    if old is not None and old is not conn:
+        old.stop(); old.close_socket()
+    conn.enqueue_control(control_msg)
+    try:
+        while True:
+            try:
+                msg = ws.receive()
+            except Exception:
+                break
+            if msg is None:
+                break
+            conn.last_activity = time.monotonic()
+            if isinstance(msg, str):
+                try:
+                    parsed = json.loads(msg)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                    conn.enqueue_control(json.dumps({"type": "pong", "t": parsed.get("t")}))
+                    continue
+                if isinstance(parsed, dict) and parsed.get("type") == "control_hello":
+                    continue
+                _notify_viewers(room_id, msg)
+    finally:
+        with rooms_lock:
+            if host_control_conns.get(room_id) is conn:
+                host_control_conns.pop(room_id, None)
+        conn.stop()
+
+
+@sock.route("/ws/viewer-control/<room_id>")
+def ws_viewer_control(ws, room_id):
+    conn = _ViewerConn(ws, room_id)
+    conn.start()
+    with rooms_lock:
+        viewer_control_conns[room_id].add(conn)
+        control_msg = json.dumps(_control_msg_locked(room_id))
+    conn.enqueue_control(control_msg)
+    try:
+        while True:
+            try:
+                cmd = ws.receive()
+            except Exception:
+                break
+            if cmd is None:
+                break
+            conn.last_activity = time.monotonic()
+            if isinstance(cmd, str):
+                try:
+                    parsed = json.loads(cmd)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    mtype = parsed.get("type")
+                    if mtype == "ping":
+                        conn.enqueue_control(json.dumps({"type": "pong", "t": parsed.get("t")}))
+                        continue
+                    if mtype == "takeover":
+                        _set_owner(room_id, "mala"); continue
+                    if mtype == "handback":
+                        _set_owner(room_id, "muse"); continue
+                    if mtype in COMMAND_TYPES:
+                        _exp = parsed.get("expires_at")
+                        if isinstance(_exp, (int, float)) and _now_ms() > _exp:
+                            conn.enqueue_control(json.dumps({"type": "cmd_ack", "id": parsed.get("id"), "cmd": mtype, "status": "expired"}))
+                            continue
+                        with rooms_lock:
+                            owner = _control_state_locked(room_id)["owner"]
+                            _has_host = room_id in host_conns or room_id in host_control_conns
+                        conn.enqueue_control(json.dumps({"type": "cmd_ack", "id": parsed.get("id"), "cmd": mtype, "status": "blocked" if owner == "mala" else "queued" if _has_host else "failed"}))
+                        if owner == "mala":
+                            continue
+            with rooms_lock:
+                host = host_control_conns.get(room_id) or host_conns.get(room_id)
+            if host is not None:
+                host.enqueue_control(cmd)
+    finally:
+        with rooms_lock:
+            viewer_control_conns[room_id].discard(conn)
+        conn.stop(); conn.close_socket()
 
 
 if __name__ == "__main__":
