@@ -96,7 +96,7 @@ wss.on("connection", (ws, req) => {
     if (!isBinary) return;
     const peer = role === "host" ? entry.friend : entry.host;
     if (peer && peer.readyState === WebSocket.OPEN) {
-      peer.send(data, { binary: true });
+      if (peer.bufferedAmount > 256 * 1024) { /* slow peer: drop stale frame, keep latest */ } else { peer.send(data, { binary: true }); }
     } else {
       sendStatus(ws, { type: "status", connected: true, peerOnline: false });
     }
