@@ -2,8 +2,13 @@ package com.example.service
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.random.Random
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -27,6 +32,28 @@ data class InternetRelayState(
   val publicViewUrl: String = "",
   val viewerCount: Int = 0,
   val errorMessage: String? = null,
+  // Who currently owns remote control: "muse" (viewer commands allowed) or
+  // "mala" (takeover: Mala is driving the phone himself, viewer commands
+  // must be ignored). Relay is authoritative and broadcasts control_state;
+  // this mirrors the last value it sent. Added with a default so existing
+  // constructors/usages elsewhere keep compiling unchanged.
+  val controlOwner: String = "muse", // == OWNER_MUSE below
+) {
+  companion object {
+    const val OWNER_MUSE = "muse"
+    const val OWNER_MALA = "mala"
+  }
+}
+
+/**
+ * Encoding profile the capture side should use right now, derived from the
+ * measured relay RTT and the OkHttp send-queue depth. See
+ * [InternetRelayClient.adaptiveProfile] for the tiers.
+ */
+data class AdaptiveEncodeProfile(
+  val frameIntervalMs: Long,
+  val jpegQuality: Int,
+  val encodeScale: Float,
 )
 
 class InternetRelayClient(
@@ -38,7 +65,9 @@ class InternetRelayClient(
     OkHttpClient.Builder()
       .connectTimeout(25, TimeUnit.SECONDS)
       .readTimeout(0, TimeUnit.SECONDS)
-      .pingInterval(20, TimeUnit.SECONDS)
+      // Protocol-level keepalive; the app-level ping/pong below (every 2 s)
+      // is what measures RTT for the adaptive profile.
+      .pingInterval(10, TimeUnit.SECONDS)
       .build()
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,6 +79,80 @@ class InternetRelayClient(
   @Volatile private var deviceWidth: Int = 1080
   @Volatile private var deviceHeight: Int = 2400
   @Volatile private var currentState = InternetRelayState()
+
+  // Guards socket replacement so a callback from a replaced/closed socket
+  // can never change state or schedule a reconnect. Every openSocket() /
+  // disconnect() / terminal callback bumps the generation; listeners capture
+  // the generation they were created with and ignore themselves once stale.
+  private val socketLock = Any()
+  private val socketGeneration = AtomicInteger(0)
+
+  // Exponential-backoff reconnect state (1 s doubling to a 15 s cap, plus
+  // 0-500 ms jitter). Reset on successful open and on manual configure /
+  // disconnect, so a fresh user action never inherits a long delay.
+  private val reconnectAttempt = AtomicInteger(0)
+  private val reconnectGeneration = AtomicInteger(0)
+
+  // RTT to the relay in ms (EMA of ping/pong samples), -1 = not measured yet.
+  @Volatile private var rttMs: Long = -1L
+  private val pingLoopGeneration = AtomicInteger(0)
+
+  // Takeover state. Deliberately NOT reset on reconnect: the relay re-sends
+  // control_state after a host reconnect, and until it does, keeping the
+  // last known owner is the safe side (if Mala had taken over, we must not
+  // briefly accept viewer commands again). It is reset to "muse" only on an
+  // explicit user-driven disconnect()/disable via configure().
+  @Volatile private var controlOwner: String = InternetRelayState.OWNER_MUSE
+  @Volatile private var lastBlockedCommandLogMs: Long = 0L
+
+  // Pending delayed taps (see handleServerMessage "tap"). Guarded by tapLock;
+  // runnables execute on the main handler.
+  private val tapLock = Any()
+  private val pendingTaps = ArrayDeque<Runnable>()
+
+  /** Last measured relay RTT in ms (EMA-smoothed), or -1 if unknown yet. */
+  val currentRttMs: Long
+    get() = rttMs
+
+  /** "muse" or "mala" — mirrors the relay's last control_state broadcast. */
+  val currentControlOwner: String
+    get() = controlOwner
+
+  /**
+   * Adaptive encode profile from RTT + send-queue depth.
+   *
+   * Tiers (frame interval / JPEG quality / downscale before encode):
+   *  - RTT < 150 ms: 33 ms (~30 FPS) / q65 / 1.0  — good link, sharp + smooth
+   *  - RTT < 300 ms: 50 ms (~20 FPS) / q58 / 1.0
+   *  - RTT < 600 ms: 80 ms (~12 FPS) / q50 / 0.85 — shrink frames to cut lag
+   *  - otherwise:   125 ms (~8 FPS)  / q42 / 0.7  — bad link, stay responsive
+   *
+   * No RTT measured yet (just connected) defaults to the second tier.
+   * A backed-up send queue downgrades further (+1 tier over ~48 KB queued,
+   * +2 over ~96 KB): queue depth is the earliest sign the uplink cannot
+   * drain frames as fast as we produce them, even before RTT reacts.
+   * (Latest-frame dropping in sendFrame caps the queue, so these thresholds
+   * are intentionally small.)
+   */
+  fun adaptiveProfile(): AdaptiveEncodeProfile {
+    val rtt = rttMs
+    var tier =
+      when {
+        rtt < 0L -> 1 // unknown yet: middle tier
+        rtt < 150L -> 0
+        rtt < 300L -> 1
+        rtt < 600L -> 2
+        else -> 3
+      }
+    val queued = currentSocket?.queueSize() ?: 0L
+    tier +=
+      when {
+        queued > 96_000L -> 2
+        queued > 48_000L -> 1
+        else -> 0
+      }
+    return PROFILE_TIERS[min(tier, PROFILE_TIERS.lastIndex)]
+  }
 
   fun configure(enabled: Boolean, baseUrl: String, roomId: String, width: Int, height: Int) {
     deviceWidth = width
@@ -72,22 +175,32 @@ class InternetRelayClient(
       active.get() &&
         cleanBase == currentBaseUrl &&
         cleanRoom == currentRoomId &&
-        currentState.status == RelayConnectionStatus.CONNECTED
+        (currentState.status == RelayConnectionStatus.CONNECTED ||
+          currentState.status == RelayConnectionStatus.CONNECTING)
     ) {
-      onFrameRequested()
+      // Already connected (or on the way) to this room: don't churn the
+      // socket. A stuck CONNECTING still resolves via connect timeout ->
+      // failure -> backoff reconnect.
+      if (currentState.status == RelayConnectionStatus.CONNECTED) onFrameRequested()
       return
     }
 
     currentBaseUrl = cleanBase
     currentRoomId = cleanRoom
     active.set(true)
+    // Manual (re)configure: fresh backoff and RTT. controlOwner is kept
+    // until the relay syncs it (see field comment) — never assume "muse".
+    reconnectAttempt.set(0)
+    rttMs = -1L
     openSocket()
   }
 
   private fun openSocket() {
     if (!active.get()) return
-    runCatching { currentSocket?.close(1000, "Reconnecting") }
-    currentSocket = null
+    // A pending backoff reconnect must not fire later and replace the
+    // socket we are about to open (e.g. manual configure during backoff).
+    reconnectGeneration.incrementAndGet()
+    mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
 
     val wsBase =
       when {
@@ -98,112 +211,264 @@ class InternetRelayClient(
     val wsUrl = "$wsBase/ws/host/$currentRoomId"
     val publicUrl = "$currentBaseUrl/view/$currentRoomId"
 
-    updateState(
-      InternetRelayState(
-        enabled = true,
-        status = RelayConnectionStatus.CONNECTING,
-        relayBaseUrl = currentBaseUrl,
-        roomId = currentRoomId,
-        publicViewUrl = publicUrl,
-        viewerCount = 0,
-        errorMessage = null,
-      )
-    )
+    stopPingLoop()
+    cancelPendingTaps()
 
-    val request = Request.Builder().url(wsUrl).build()
-    currentSocket =
-      client.newWebSocket(
-        request,
-        object : WebSocketListener() {
-          override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (!active.get()) {
-              webSocket.close(1000, "Stopped")
-              return
+    // Invalidate + close the previous socket BEFORE creating the new one, and
+    // hold socketLock across creation/assignment so a fast onOpen on an
+    // OkHttp thread cannot observe a half-swapped currentSocket.
+    var generation = -1
+    synchronized(socketLock) {
+      if (!active.get()) return
+      generation = socketGeneration.incrementAndGet()
+      val old = currentSocket
+      currentSocket = null
+      runCatching { old?.close(1000, "Reconnecting") }
+      // cancel() as well: close() alone waits for the peer's close reply and
+      // a dead peer could keep the old socket (and its queue) alive.
+      runCatching { old?.cancel() }
+
+      updateState(
+        InternetRelayState(
+          enabled = true,
+          status = RelayConnectionStatus.CONNECTING,
+          relayBaseUrl = currentBaseUrl,
+          roomId = currentRoomId,
+          publicViewUrl = publicUrl,
+          viewerCount = 0,
+          errorMessage = null,
+          // Carry last known owner across reconnects until relay re-syncs.
+          controlOwner = controlOwner,
+        )
+      )
+
+      val request = Request.Builder().url(wsUrl).build()
+      currentSocket =
+        client.newWebSocket(
+          request,
+          object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+              synchronized(socketLock) {
+                if (!isCurrentSocket(webSocket, generation)) {
+                  runCatching { webSocket.close(1000, "Stale") }
+                  return
+                }
+                if (!active.get()) {
+                  runCatching { webSocket.close(1000, "Stopped") }
+                  return
+                }
+                reconnectAttempt.set(0)
+                webSocket.send(
+                  JSONObject().put("width", deviceWidth).put("height", deviceHeight).toString()
+                )
+                mutateState {
+                  it.copy(
+                    enabled = true,
+                    status = RelayConnectionStatus.CONNECTED,
+                    publicViewUrl = publicUrl,
+                    errorMessage = null,
+                    controlOwner = controlOwner,
+                  )
+                }
+              }
+              startPingLoop(generation)
+              onFrameRequested()
             }
-            webSocket.send(
-              JSONObject().put("width", deviceWidth).put("height", deviceHeight).toString()
-            )
-            updateState(
-              currentState.copy(
-                enabled = true,
-                status = RelayConnectionStatus.CONNECTED,
-                publicViewUrl = publicUrl,
-                errorMessage = null,
-              )
-            )
-            onFrameRequested()
-          }
 
-          override fun onMessage(webSocket: WebSocket, text: String) {
-            handleServerMessage(text)
-          }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+              if (!isCurrentSocket(webSocket, generation)) return
+              handleServerMessage(text)
+            }
 
-          override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (!active.get()) return
-            updateState(
-              currentState.copy(
-                status = RelayConnectionStatus.ERROR,
-                errorMessage = t.localizedMessage ?: "Relay connection failed",
-              )
-            )
-            scheduleReconnect()
-          }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+              if (!isCurrentSocket(webSocket, generation)) return
+              // Complete the close handshake so onClosed fires and the
+              // reconnect path runs instead of hanging half-open.
+              runCatching { webSocket.close(1000, null) }
+            }
 
-          override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (!active.get()) return
-            updateState(
-              currentState.copy(
-                status = RelayConnectionStatus.DISCONNECTED,
-                viewerCount = 0,
-              )
-            )
-            scheduleReconnect()
-          }
-        },
-      )
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+              if (!claimTerminalCallback(webSocket, generation)) return
+              mutateState {
+                it.copy(
+                  status = RelayConnectionStatus.ERROR,
+                  errorMessage = t.localizedMessage ?: "Relay connection failed",
+                  viewerCount = 0,
+                )
+              }
+              scheduleReconnect()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+              if (!claimTerminalCallback(webSocket, generation)) return
+              mutateState {
+                it.copy(
+                  status = RelayConnectionStatus.DISCONNECTED,
+                  viewerCount = 0,
+                )
+              }
+              scheduleReconnect()
+            }
+          },
+        )
+    }
+  }
+
+  /**
+   * True only while [webSocket] is still the live socket for [generation].
+   * currentSocket may briefly be null while openSocket() is mid-swap; the
+   * generation check is the authoritative staleness test.
+   */
+  private fun isCurrentSocket(webSocket: WebSocket, generation: Int): Boolean {
+    if (generation != socketGeneration.get()) return false
+    val current = currentSocket
+    return current == null || current === webSocket
+  }
+
+  /**
+   * Atomically claim a terminal callback (failure/closed): returns false for
+   * stale sockets and for the second of an onFailure+onClosed pair, so state
+   * changes and reconnect scheduling happen exactly once per socket.
+   */
+  private fun claimTerminalCallback(webSocket: WebSocket, generation: Int): Boolean {
+    synchronized(socketLock) {
+      if (!isCurrentSocket(webSocket, generation)) return false
+      socketGeneration.incrementAndGet() // invalidate any further callbacks
+      if (currentSocket === webSocket) currentSocket = null
+    }
+    stopPingLoop()
+    cancelPendingTaps()
+    rttMs = -1L // stale RTT must not drive the profile after reconnect
+    return active.get()
   }
 
   private fun scheduleReconnect() {
+    if (!active.get()) return
+    val attempt = reconnectAttempt.getAndIncrement()
+    // 1 s, 2 s, 4 s, 8 s, then capped at 15 s, + 0-500 ms jitter so many
+    // hosts don't reconnect in lockstep after a relay restart.
+    val backoffMs = min(1000L shl min(attempt, 4), 15_000L)
+    val delayMs = backoffMs + Random.nextLong(0L, 501L)
+    val generation = reconnectGeneration.incrementAndGet()
     mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
     mainHandler.postAtTime(
-      { if (active.get()) openSocket() },
+      {
+        if (active.get() && generation == reconnectGeneration.get()) openSocket()
+      },
       RECONNECT_TOKEN,
-      android.os.SystemClock.uptimeMillis() + 3000L,
+      SystemClock.uptimeMillis() + delayMs,
     )
   }
 
-  fun sendFrame(jpegBytes: ByteArray, width: Int, height: Int) {
-    deviceWidth = width
-    deviceHeight = height
-    val ws = currentSocket ?: return
-    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return
-    if (ws.queueSize() > 512_000L) return
-    ws.send(jpegBytes.toByteString(0, jpegBytes.size))
+  // ---- RTT ping/pong -------------------------------------------------------
+
+  private fun startPingLoop(socketGen: Int) {
+    // If this socket already failed/closed before we got here, don't start
+    // a loop for it (claimTerminalCallback bumped the socket generation).
+    if (socketGen != socketGeneration.get()) return
+    val generation = pingLoopGeneration.incrementAndGet()
+    mainHandler.removeCallbacksAndMessages(PING_TOKEN)
+    schedulePing(generation, initialDelayMs = 0L)
   }
 
-  fun sendAudioPacket(packet: ByteArray) {
-    val ws = currentSocket ?: return
-    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return
-    // Keep audio latency bounded; drop packets rather than building a stale queue.
-    if (ws.queueSize() > 256_000L) return
-    ws.send(packet.toByteString(0, packet.size))
+  private fun stopPingLoop() {
+    pingLoopGeneration.incrementAndGet()
+    mainHandler.removeCallbacksAndMessages(PING_TOKEN)
   }
+
+  private fun schedulePing(generation: Int, initialDelayMs: Long) {
+    mainHandler.postDelayed(
+      {
+        // Generation guard: a ping runnable that was already executing when
+        // stopPingLoop() removed callbacks must not resurrect the loop.
+        if (generation != pingLoopGeneration.get() || !active.get()) return@postDelayed
+        val ws = currentSocket
+        if (ws != null && currentState.status == RelayConnectionStatus.CONNECTED) {
+          // t is echoed back verbatim by the relay in the pong; monotonic
+          // clock so wall-clock changes can't corrupt the sample.
+          val t = SystemClock.elapsedRealtime()
+          runCatching {
+            ws.send(JSONObject().put("type", "ping").put("t", t).toString())
+          }
+        }
+        schedulePing(generation, initialDelayMs = PING_INTERVAL_MS)
+      },
+      PING_TOKEN,
+      initialDelayMs,
+    )
+  }
+
+  private fun handlePong(json: JSONObject) {
+    val t = json.optLong("t", -1L)
+    if (t <= 0L) return
+    val sample = SystemClock.elapsedRealtime() - t
+    if (sample < 0L || sample > 10_000L) return // implausible; ignore
+    val previous = rttMs
+    // EMA (alpha 0.3): reacts within a few pings but ignores single spikes.
+    rttMs = if (previous < 0L) sample else (previous * 7 + sample * 3) / 10
+  }
+
+  // ---- Sending -------------------------------------------------------------
+
+  /**
+   * Latest-frame-only: if more than roughly one frame is already queued in
+   * OkHttp, drop this frame instead of letting stale frames accumulate —
+   * the next capture (33-125 ms later) is fresher anyway. Returns true if
+   * the frame was handed to OkHttp.
+   */
+  fun sendFrame(jpegBytes: ByteArray, width: Int, height: Int): Boolean {
+    deviceWidth = width
+    deviceHeight = height
+    val ws = currentSocket ?: return false
+    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return false
+    val queueLimit = max(48_000L, jpegBytes.size.toLong())
+    if (ws.queueSize() > queueLimit) return false
+    return ws.send(jpegBytes.toByteString(0, jpegBytes.size))
+  }
+
+  fun sendAudioPacket(packet: ByteArray): Boolean {
+    val ws = currentSocket ?: return false
+    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return false
+    // Keep audio latency bounded; drop packets rather than building a stale
+    // queue (tightened from 256 KB: at ~32-64 kbps that was many seconds).
+    if (ws.queueSize() > 64_000L) return false
+    return ws.send(packet.toByteString(0, packet.size))
+  }
+
+  // ---- Receiving -----------------------------------------------------------
 
   private fun handleServerMessage(raw: String) {
     try {
       val json = JSONObject(raw)
       val type = json.optString("type")
-      if (type == "viewer_count") {
-        val count = json.optInt("count", 0)
-        updateState(currentState.copy(viewerCount = count))
-        if (count > 0) {
-          onFrameRequested()
+      when (type) {
+        "pong" -> {
+          handlePong(json)
+          return
         }
-        return
-      }
-      if (type == "request_frame") {
-        onFrameRequested()
-        return
+        "control_state" -> {
+          handleControlState(json)
+          return
+        }
+        "viewer_count" -> {
+          val count = json.optInt("count", 0)
+          mutateState { it.copy(viewerCount = count) }
+          if (count > 0) onFrameRequested()
+          return
+        }
+        "request_frame" -> {
+          onFrameRequested()
+          return
+        }
+        "tap", "swipe", "key" -> {
+          // Defense in depth: the relay already drops viewer commands while
+          // Mala has taken over, but never execute one that somehow arrives.
+          if (controlOwner == InternetRelayState.OWNER_MALA) {
+            logBlockedCommandThrottled()
+            return
+          }
+        }
+        else -> return // unknown message type; ignore
       }
 
       val service = RemoteControlAccessibilityService.instance
@@ -224,10 +489,16 @@ class InternetRelayClient(
               .optDouble("y", 0.0)
               .toFloat()
               .coerceIn(0f, (deviceHeight - 1).coerceAtLeast(1).toFloat())
-          service.performTap(x, y)
-          onRemoteInputLog("Internet Tap -> (${x.toInt()}, ${y.toInt()})")
+          scheduleDelayedTap(x, y)
         }
         "swipe" -> {
+          // A swipe means the pointerdown "tap" was really the start of a
+          // drag/scroll: cancel pending taps so scrolling never clicks.
+          // Choice: cancel ALL pending taps in the window (not just the most
+          // recent) — a drag beginning within 90 ms of any queued tap makes
+          // every one of them suspect, and a genuine rapid double-tap is
+          // not followed by a swipe that fast.
+          cancelPendingTaps()
           val maxW = (deviceWidth - 1).coerceAtLeast(1).toFloat()
           val maxH = (deviceHeight - 1).coerceAtLeast(1).toFloat()
           val x1 = json.optDouble("x1", 0.0).toFloat().coerceIn(0f, maxW)
@@ -241,6 +512,7 @@ class InternetRelayClient(
           )
         }
         "key" -> {
+          // Nav keys execute immediately (no tap-style delay).
           val action = json.optString("action", "")
           if (service.performNavAction(action)) {
             onRemoteInputLog("Internet Button -> ${action.uppercase()}")
@@ -252,15 +524,92 @@ class InternetRelayClient(
     }
   }
 
+  private fun handleControlState(json: JSONObject) {
+    val owner = json.optString("owner", "")
+    if (owner != InternetRelayState.OWNER_MUSE && owner != InternetRelayState.OWNER_MALA) return
+    val previous = controlOwner
+    controlOwner = owner
+    // Always sync state (relay re-sends this on reconnect), log only on an
+    // actual change so reconnects don't spam the host log / lastInputEvent.
+    mutateState { it.copy(controlOwner = owner) }
+    if (owner == previous) return
+    if (owner == InternetRelayState.OWNER_MALA) {
+      // A tap queued just before takeover must not fire under Mala's hands.
+      cancelPendingTaps()
+      onRemoteInputLog("Takeover: Mala खुद चला रहे हैं — Muse रुका है")
+    } else {
+      onRemoteInputLog("Handback: control वापस Muse के पास")
+    }
+  }
+
+  private fun logBlockedCommandThrottled() {
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastBlockedCommandLogMs < 5_000L) return
+    lastBlockedCommandLogMs = now
+    onRemoteInputLog("Takeover active — viewer command ignored")
+  }
+
+  /**
+   * Viewer sends tap on pointerdown and swipe on pointerup if the user
+   * dragged, so hold each tap for [TAP_DELAY_MS]: if a swipe arrives in that
+   * window the tap is cancelled (scrolling must not click). Each tap gets
+   * its own runnable, so rapid double-taps both fire when no swipe follows.
+   */
+  private fun scheduleDelayedTap(x: Float, y: Float) {
+    val runnable =
+      object : Runnable {
+        override fun run() {
+          synchronized(tapLock) { pendingTaps.remove(this) }
+          // Re-check at fire time: takeover/reconnect may have raced the cancel.
+          if (controlOwner == InternetRelayState.OWNER_MALA) {
+            logBlockedCommandThrottled()
+            return
+          }
+          val service = RemoteControlAccessibilityService.instance
+          if (service == null) {
+            onRemoteInputLog("Internet input ignored (Accessibility Off)")
+            return
+          }
+          service.performTap(x, y)
+          onRemoteInputLog("Internet Tap -> (${x.toInt()}, ${y.toInt()})")
+        }
+      }
+    synchronized(tapLock) { pendingTaps.addLast(runnable) }
+    mainHandler.postDelayed(runnable, TAP_DELAY_MS)
+  }
+
+  private fun cancelPendingTaps() {
+    val toCancel: List<Runnable>
+    synchronized(tapLock) {
+      if (pendingTaps.isEmpty()) return
+      toCancel = pendingTaps.toList()
+      pendingTaps.clear()
+    }
+    toCancel.forEach { mainHandler.removeCallbacks(it) }
+  }
+
   fun disconnect(
     relayBaseUrl: String = currentBaseUrl,
     roomId: String = currentRoomId,
     error: String? = null,
   ) {
     active.set(false)
+    reconnectGeneration.incrementAndGet()
     mainHandler.removeCallbacksAndMessages(RECONNECT_TOKEN)
-    runCatching { currentSocket?.close(1000, "Closed") }
-    currentSocket = null
+    stopPingLoop()
+    cancelPendingTaps()
+    synchronized(socketLock) {
+      socketGeneration.incrementAndGet() // stale callbacks become no-ops
+      val old = currentSocket
+      currentSocket = null
+      runCatching { old?.close(1000, "Closed") }
+      runCatching { old?.cancel() }
+    }
+    reconnectAttempt.set(0)
+    rttMs = -1L
+    // Explicit user-driven stop/disable: reset takeover state. (Reconnects
+    // keep the last known owner until the relay re-syncs — see field doc.)
+    controlOwner = InternetRelayState.OWNER_MUSE
     updateState(
       InternetRelayState(
         enabled = false,
@@ -271,17 +620,41 @@ class InternetRelayClient(
           if (relayBaseUrl.isNotBlank() && roomId.isNotBlank()) "$relayBaseUrl/view/$roomId" else "",
         viewerCount = 0,
         errorMessage = error,
+        controlOwner = InternetRelayState.OWNER_MUSE,
       )
     )
   }
 
+  private val stateLock = Any()
+
   private fun updateState(newState: InternetRelayState) {
-    currentState = newState
+    synchronized(stateLock) { currentState = newState }
+    onStateChanged(newState)
+  }
+
+  /** Read-modify-write state atomically; callbacks fire outside the lock. */
+  private fun mutateState(transform: (InternetRelayState) -> InternetRelayState) {
+    val newState: InternetRelayState
+    synchronized(stateLock) {
+      newState = transform(currentState)
+      currentState = newState
+    }
     onStateChanged(newState)
   }
 
   companion object {
     private val RECONNECT_TOKEN = Any()
+    private val PING_TOKEN = Any()
+    private const val PING_INTERVAL_MS = 2_000L
+    private const val TAP_DELAY_MS = 90L
+
+    private val PROFILE_TIERS =
+      listOf(
+        AdaptiveEncodeProfile(frameIntervalMs = 33L, jpegQuality = 65, encodeScale = 1.0f),
+        AdaptiveEncodeProfile(frameIntervalMs = 50L, jpegQuality = 58, encodeScale = 1.0f),
+        AdaptiveEncodeProfile(frameIntervalMs = 80L, jpegQuality = 50, encodeScale = 0.85f),
+        AdaptiveEncodeProfile(frameIntervalMs = 125L, jpegQuality = 42, encodeScale = 0.7f),
+      )
 
     fun normalizeHttpBase(raw: String): String {
       val trimmed = raw.trim().trimEnd('/')

@@ -10,7 +10,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -67,6 +70,19 @@ class ScreenCastService : Service() {
   private var packedPixelBuffer: ByteBuffer? = null
   private var rowScratch: ByteArray? = null
 
+  // Reusable encode bitmaps (capture thread only — encodeImageToJpeg is
+  // called solely from the ImageReader listener on captureHandler), so we
+  // don't allocate a full Bitmap + output stream for every frame. Recreated
+  // only when the required size changes; references are dropped (not
+  // recycled) in stopResourcesOnly because that runs on another thread and
+  // must not recycle a bitmap a queued capture callback might still touch.
+  private var captureBitmap: Bitmap? = null
+  private var scaledBitmap: Bitmap? = null
+  private val scaleCanvas = Canvas()
+  private val scalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+  private val scaleDstRect = RectF()
+  private val jpegOut = ByteArrayOutputStream()
+
   private val keepaliveRunnable =
     object : Runnable {
       override fun run() {
@@ -79,8 +95,11 @@ class ScreenCastService : Service() {
             _hostState.value.internetRelay.viewerCount > 0 &&
             now - lastRelaySentMs >= 1500L
         ) {
-          relay.sendFrame(bytes, physicalWidth, physicalHeight)
-          lastRelaySentMs = now
+          // Only stamp on actual send: if the frame was dropped because the
+          // relay queue was backed up, the next keepalive should retry.
+          if (relay.sendFrame(bytes, physicalWidth, physicalHeight)) {
+            lastRelaySentMs = now
+          }
         }
         captureHandler?.postDelayed(this, 1500L)
       }
@@ -230,8 +249,9 @@ class ScreenCastService : Service() {
         },
         onFrameRequested = {
           val bytes = lastJpegBytes
-          if (bytes != null) {
-            relayClient?.sendFrame(bytes, physicalWidth, physicalHeight)
+          if (bytes != null &&
+            relayClient?.sendFrame(bytes, physicalWidth, physicalHeight) == true
+          ) {
             lastRelaySentMs = System.currentTimeMillis()
           }
         },
@@ -281,16 +301,22 @@ class ScreenCastService : Service() {
         val now = System.currentTimeMillis()
         val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
         try {
-          if (now - lastEncodedMs < 75L && lastJpegBytes != null) {
+          // Adaptive throttle: relay RTT/queue profile when internet
+          // viewers are actually watching, otherwise the local default.
+          // (Was a fixed 75 ms ≈ 13 FPS cap regardless of link quality.)
+          val profile = currentEncodeProfile(relay)
+          if (now - lastEncodedMs < profile.frameIntervalMs && lastJpegBytes != null) {
             return@setOnImageAvailableListener
           }
           lastEncodedMs = now
 
-          val jpegBytes = encodeImageToJpeg(image) ?: return@setOnImageAvailableListener
+          val jpegBytes =
+            encodeImageToJpeg(image, profile) ?: return@setOnImageAvailableListener
           lastJpegBytes = jpegBytes
           server.updateFrame(jpegBytes, physicalWidth, physicalHeight)
-          relay.sendFrame(jpegBytes, physicalWidth, physicalHeight)
-          lastRelaySentMs = now
+          if (relay.sendFrame(jpegBytes, physicalWidth, physicalHeight)) {
+            lastRelaySentMs = now
+          }
         } catch (e: Exception) {
           _hostState.update {
             it.copy(errorMessage = "Frame capture error: ${e.localizedMessage ?: e.javaClass.simpleName}")
@@ -327,7 +353,29 @@ class ScreenCastService : Service() {
     }
   }
 
-  private fun encodeImageToJpeg(image: Image): ByteArray? {
+  /**
+   * Encode profile for the next frame. One JPEG feeds both the local HTTP
+   * server and the internet relay, so the relay's adaptive profile only
+   * drives encoding while relay viewers are actually connected; with the
+   * relay off/idle, local viewers keep the default 40 ms (~25 FPS) / q60 /
+   * full stream size instead of being dragged down by relay RTT.
+   * Takeover state surfaces to the host UI via lastInputEvent (the relay
+   * client's control_state log) and InternetRelayState.controlOwner.
+   */
+  private fun currentEncodeProfile(relay: InternetRelayClient): AdaptiveEncodeProfile {
+    val relayState = _hostState.value.internetRelay
+    return if (
+      relayState.enabled &&
+        relayState.status == RelayConnectionStatus.CONNECTED &&
+        relayState.viewerCount > 0
+    ) {
+      relay.adaptiveProfile()
+    } else {
+      LOCAL_DEFAULT_PROFILE
+    }
+  }
+
+  private fun encodeImageToJpeg(image: Image, profile: AdaptiveEncodeProfile): ByteArray? {
     val plane = image.planes.firstOrNull() ?: return null
     val srcBuffer = plane.buffer
     val pixelStride = plane.pixelStride
@@ -359,15 +407,42 @@ class ScreenCastService : Service() {
     }
 
     packed.rewind()
-    val bitmap = Bitmap.createBitmap(streamWidth, streamHeight, Bitmap.Config.ARGB_8888)
-    return try {
-      bitmap.copyPixelsFromBuffer(packed)
-      val out = ByteArrayOutputStream()
-      bitmap.compress(Bitmap.CompressFormat.JPEG, 60, out)
-      out.toByteArray()
-    } finally {
-      bitmap.recycle()
-    }
+    // Reuse the capture bitmap across frames (capture thread only).
+    val bitmap =
+      captureBitmap?.takeIf {
+        !it.isRecycled && it.width == streamWidth && it.height == streamHeight
+      }
+        ?: Bitmap.createBitmap(streamWidth, streamHeight, Bitmap.Config.ARGB_8888).also {
+          captureBitmap = it
+        }
+    bitmap.copyPixelsFromBuffer(packed)
+
+    // Downscale before JPEG when the adaptive profile asks for it (bad
+    // relay link): smaller frames drain faster and cut control lag.
+    val toEncode =
+      if (profile.encodeScale < 0.999f) {
+        val targetWidth =
+          ((streamWidth * profile.encodeScale).toInt().coerceAtLeast(2) / 2) * 2
+        val targetHeight =
+          ((streamHeight * profile.encodeScale).toInt().coerceAtLeast(2) / 2) * 2
+        val scaled =
+          scaledBitmap?.takeIf {
+            !it.isRecycled && it.width == targetWidth && it.height == targetHeight
+          }
+            ?: Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also {
+              scaledBitmap = it
+            }
+        scaleCanvas.setBitmap(scaled)
+        scaleDstRect.set(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat())
+        scaleCanvas.drawBitmap(bitmap, null, scaleDstRect, scalePaint)
+        scaled
+      } else {
+        bitmap
+      }
+
+    jpegOut.reset()
+    toEncode.compress(Bitmap.CompressFormat.JPEG, profile.jpegQuality, jpegOut)
+    return jpegOut.toByteArray()
   }
 
   private fun readDisplayMetrics(wm: WindowManager): Triple<Int, Int, Int> {
@@ -404,6 +479,12 @@ class ScreenCastService : Service() {
     lastJpegBytes = null
     packedPixelBuffer = null
     rowScratch = null
+    // Drop (don't recycle) reusable bitmaps: this runs off the capture
+    // thread; see field comment. GC reclaims the pixel memory.
+    captureBitmap = null
+    scaledBitmap = null
+    lastEncodedMs = 0L
+    lastRelaySentMs = 0L
   }
 
   private fun stopHosting() {
@@ -443,6 +524,10 @@ class ScreenCastService : Service() {
     const val EXTRA_RELAY_ROOM_ID = "relay_room_id"
     private const val CHANNEL_ID = "termuxcast_host_channel"
     private const val NOTIFICATION_ID = 4201
+
+    /** Local-only / relay-idle encode default: 40 ms (~25 FPS), q60, 1.0x. */
+    private val LOCAL_DEFAULT_PROFILE =
+      AdaptiveEncodeProfile(frameIntervalMs = 40L, jpegQuality = 60, encodeScale = 1.0f)
 
     private val _hostState = MutableStateFlow(NativeHostState())
     val hostState: StateFlow<NativeHostState> = _hostState.asStateFlow()
