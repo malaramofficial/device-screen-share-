@@ -198,10 +198,10 @@ def stream_loop():
                 width = state["screen_width"]
                 height = state["screen_height"]
                 state["last_frame_at"] = time.time()
-                state["frames_sent"] += 1
+                state["frames_sent"] += 1; state["fps"] = round(1.0 / max(time.monotonic() - started, 0.001), 1)
             socketio.emit("screen_frame", {
                 "image": frame_b64,
-                "format": fmt,
+                "format": fmt, "mime": "image/" + fmt, "kb": round(size / 1024, 1), "fps": state.get("fps", 0),
                 "width": width,
                 "height": height,
                 "size": size,
@@ -335,7 +335,7 @@ def handle_swipe(data):
     y1 = int(data.get("y1", 0))
     x2 = int(data.get("x2", 0))
     y2 = int(data.get("y2", 0))
-    duration = int(data.get("duration", 300))
+    duration = int(data.get("duration", data.get("duration_ms", 300)))
     input_executor.submit(
         run_adb_shell, serial,
         ["input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration)],
@@ -347,7 +347,7 @@ def handle_keyevent(data):
     serial = _serial_or_none() or get_connected_serial()
     if not serial or not data:
         return
-    key = data.get("key")
+    key = data.get("key") or data.get("action")
     code = KEYCODE_MAP.get(key)
     if code is None:
         try:
@@ -397,7 +397,7 @@ def handle_adb_connect(data):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
+    socketio.on("stream_config")(handle_set_preset); port = int(os.environ.get("PORT", "5000"))
     print("Starting TermuxCast server on 0.0.0.0:%d" % port)
     print("Pillow JPEG compression:", "ENABLED" if HAS_PILLOW else "DISABLED (install python-pillow)")
     socketio.run(app, host="0.0.0.0", port=port, allow_unsafe_werkzeug=True)
