@@ -376,7 +376,7 @@
       }
       ctx.drawImage(frameImg, 0, 0, canvas.width, canvas.height);
       if (!hasFirstFrame) {
-        hasFirstFrame = true;
+        hasFirstFrame = true; lastFrameAt = Date.now();
         overlay.classList.add("hidden");
       }
     };
@@ -384,7 +384,7 @@
     socket.on("connect", () => {
       statusDot.className = "status-dot online";
       overlayTitle.textContent = "Connected — waiting for frame...";
-      overlayDesc.textContent = "Ensure local ADB is paired and connected in Termux.";
+      overlayDesc.textContent = "Ensure local ADB is paired and connected in Termux."; lastFrameAt = Date.now(); socket.emit("request_stream");
     });
 
     socket.on("disconnect", () => {
