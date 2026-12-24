@@ -365,9 +365,13 @@ def handle_send_text(data):
     text = str(data.get("text", ""))
     if not text:
         return
-    # adb input text uses %s for spaces and does not handle most punctuation well
-    safe_text = text.replace(" ", "%s")
-    safe_text = re.sub(r"[^A-Za-z0-9%._@+\-]", "", safe_text)
+    # One-shot command typing (no per-key taps). adb joins shell args and
+    # the phone shell re-parses them, so escape shell metacharacters and
+    # encode spaces as %s (adb input text convention). Note: adb input
+    # text cannot type most non-ASCII (Hindi) — the Android app relay
+    # "text" command (Accessibility setText) is the Hindi-capable path.
+    safe_text = text.replace("%", "%%").replace(" ", "%s")
+    safe_text = re.sub(r"([\\\"\'`$&|;<>\(\)\[\]\{\}*?~#!=])", r"\\\1", safe_text)
     if safe_text:
         input_executor.submit(run_adb_shell, serial, ["input", "text", safe_text])
 

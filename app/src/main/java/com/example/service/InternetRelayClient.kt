@@ -456,7 +456,7 @@ class InternetRelayClient(
           onFrameRequested()
           return
         }
-        "tap", "swipe", "key" -> {
+        "tap", "swipe", "key", "text", "batch" -> {
           // Defense in depth: the relay already drops viewer commands while
           // Mala has taken over, but never execute one that somehow arrives.
           if (controlOwner == InternetRelayState.OWNER_MALA) {
@@ -474,6 +474,50 @@ class InternetRelayClient(
       }
 
       when (type) {
+        "batch" -> {
+          // One websocket round-trip for a whole sequence, executed on
+          // the phone back-to-back — like driving Muse's own browser.
+          // {"type":"batch","actions":[
+          //   {"type":"tap","x":360,"y":800},
+          //   {"type":"text","text":"पूरा text","mode":"replace"},
+          //   {"type":"wait","ms":300},
+          //   {"type":"key","action":"back"}]}
+          // Taps default to instant inside a batch; text defaults to a
+          // short 90 ms focus delay (tap gesture is ~45 ms). Each action
+          // re-checks takeover when it fires.
+          val actions = json.optJSONArray("actions") ?: return
+          var offsetMs = 0L
+          for (i in 0 until actions.length().coerceAtMost(50)) {
+            val action = actions.optJSONObject(i) ?: continue
+            when (action.optString("type")) {
+              "wait" -> offsetMs += action.optLong("ms", 0L).coerceIn(0L, 10_000L)
+              "tap", "swipe", "key", "text" -> {
+                if (action.optString("type") == "tap" && !action.has("instant")) {
+                  action.put("instant", true)
+                }
+                if (action.optString("type") == "text" && !action.has("delay_ms")) {
+                  action.put("delay_ms", 90L)
+                }
+                val raw = action.toString()
+                val at = offsetMs
+                if (at <= 0L) {
+                  handleServerMessage(raw)
+                } else {
+                  mainHandler.postDelayed({ handleServerMessage(raw) }, at)
+                }
+                // Keep sequence order: next action starts after this one
+                // has had time to land (text focus delay / swipe time).
+                offsetMs += when (action.optString("type")) {
+                  "text" -> action.optLong("delay_ms", 90L) + 60L
+                  "swipe" -> action.optLong("duration", 220L) + 40L
+                  "tap" -> 70L
+                  else -> 40L
+                }
+              }
+            }
+          }
+          onRemoteInputLog("Internet Batch -> ${actions.length()} actions")
+        }
         "tap" -> {
           val x =
             json
@@ -485,7 +529,16 @@ class InternetRelayClient(
               .optDouble("y", 0.0)
               .toFloat()
               .coerceIn(0f, (deviceHeight - 1).coerceAtLeast(1).toFloat())
-          scheduleDelayedTap(x, y)
+          if (json.optBoolean("instant", false)) {
+            // Command tap: exact coordinates, fire NOW — no 90 ms
+            // swipe-cancel window (that only exists for canvas pointer
+            // taps, where a drag may follow). This is the fast, accurate
+            // path Muse should use: {"type":"tap","x":..,"y":..,"instant":true}
+            service.performTap(x, y)
+            onRemoteInputLog("Internet Command Tap -> (${x.toInt()}, ${y.toInt()})")
+          } else {
+            scheduleDelayedTap(x, y)
+          }
         }
         "swipe" -> {
           // A swipe means the pointerdown "tap" was really the start of a
@@ -512,6 +565,32 @@ class InternetRelayClient(
           val action = json.optString("action", "")
           if (service.performNavAction(action)) {
             onRemoteInputLog("Internet Button -> ${action.uppercase()}")
+          }
+        }
+        "text" -> {
+          // Command-based typing: whole string in one go (setText/paste),
+          // never per-key taps. Delay slightly so a just-sent tap that
+          // focuses the field fires first (tap delay is 90 ms).
+          val text = json.optString("text", "").take(10_000)
+          val mode = json.optString("mode", "insert")
+          if (text.isNotEmpty()) {
+            mainHandler.postDelayed({
+              if (controlOwner == InternetRelayState.OWNER_MALA) {
+                logBlockedCommandThrottled()
+                return@postDelayed
+              }
+              val svc = RemoteControlAccessibilityService.instance
+              if (svc == null) {
+                onRemoteInputLog("Internet text ignored (Accessibility Off)")
+                return@postDelayed
+              }
+              val ok = svc.performTextInput(text, mode)
+              // Log length only — never the content itself.
+              onRemoteInputLog(
+                if (ok) "Internet Text -> ${text.length} chars ($mode)"
+                else "Internet Text FAILED (${text.length} chars) — field focused hai?"
+              )
+            }, json.optLong("delay_ms", TEXT_AFTER_TAP_DELAY_MS).coerceIn(0L, 5_000L))
           }
         }
       }
@@ -643,6 +722,7 @@ class InternetRelayClient(
   companion object {
     private const val PING_INTERVAL_MS = 2_000L
     private const val TAP_DELAY_MS = 90L
+    private const val TEXT_AFTER_TAP_DELAY_MS = 220L
 
     private val PROFILE_TIERS =
       listOf(

@@ -149,3 +149,27 @@ Hard-refresh the viewer page (Ctrl+Shift+R) after updating so it loads the new `
 - **Offline / no frames (Termux path):** check `adb devices`, re-run `adb connect 127.0.0.1:5555`, confirm wake-lock + battery exclusion above, then hard-refresh the viewer. The viewer auto-reconnects and re-requests the stream after 5s without frames.
 - **Low FPS (Termux path):** use Fast/Balanced, confirm Pillow is enabled, stay on the same Wi-Fi, avoid Sharp on large screens.
 - **Status check (Termux path):** open `/api/status` on the server for ADB state, preset, client count and frames sent.
+
+## Command tap / text (no per-key typing, no visual clicking)
+
+Viewer exposes a command API (device-pixel coordinates). Muse should use
+these instead of clicking the cast image or tapping keyboard keys:
+
+```js
+tcTap(x, y)                    // exact-coordinate INSTANT tap
+tcSwipe(x1, y1, x2, y2, ms)    // one-command swipe
+tcText("पूरा text", "insert")  // whole string at cursor (Accessibility setText/paste)
+tcText("new query", "replace") // replace field content (address/search box)
+tcKey("back")                  // back/home/recents/notifications
+```
+
+Wire format: `{"type":"tap","x":360,"y":800,"instant":true}`,
+`{"type":"text","text":"...","mode":"insert|replace|append"}`.
+Text goes into the currently focused editable field in one operation
+(full Hindi/Unicode); tap the field first if it is not focused.
+Takeover mode blocks tap/swipe/key/text alike. The viewer also has a
+text box (⌨ भेजो / बदलो) and an X/Y Command Tap row for manual use.
+
+Batch (fastest): `tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300},{type:"key",action:"back"}])`
+or shortcut `tcTapText(x, y, "पूरा text")` — one command, phone executes
+the sequence back-to-back with minimal internal delays.

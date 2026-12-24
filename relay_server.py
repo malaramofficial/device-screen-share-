@@ -330,6 +330,9 @@ VIEWER_HTML = """<!DOCTYPE html>
       box-shadow: 0 8px 24px rgba(0,0,0,.5); z-index: 3;
     }
     .control-bar { flex-shrink: 0; }
+    .text-bar { display:flex; gap:8px; padding:8px 10px; background:rgba(10,16,24,.92); }
+    .text-bar input { flex:1; min-width:0; padding:12px; border-radius:10px; border:1px solid #2b3b4d; background:#0d1622; color:var(--text); font-size:16px; }
+    .text-bar button { padding:12px 14px; border-radius:10px; border:1px solid #2b3b4d; background:var(--accent-soft); color:var(--text); font-weight:700; cursor:pointer; }
     #takeoverBtn {
       width: 100%; height: 54px; border-radius: 14px; cursor: pointer;
       background: var(--surface); border: 1px solid var(--border);
@@ -383,6 +386,16 @@ VIEWER_HTML = """<!DOCTYPE html>
     <div class="control-bar">
       <button id="takeoverBtn" type="button">✋ Takeover (मैं चलाऊँगा)</button>
     </div>
+    <form class="text-bar" id="textForm">
+      <input id="textInput" type="text" autocomplete="off" placeholder="पूरा text यहाँ लिखो — एक साथ phone में जाएगा" />
+      <button type="submit" title="Cursor पर डालो">⌨ भेजो</button>
+      <button type="button" id="textReplaceBtn" title="Field का पुराना text हटाकर ये डालो">बदलो</button>
+    </form>
+    <form class="text-bar" id="tapForm">
+      <input id="tapX" type="number" inputmode="numeric" placeholder="X" style="max-width:90px" />
+      <input id="tapY" type="number" inputmode="numeric" placeholder="Y" style="max-width:90px" />
+      <button type="submit" title="Exact coordinates पर तुरंत tap">👆 Command Tap</button>
+    </form>
     <nav class="nav">
       <button type="button" data-key="back">◀ Back</button>
       <button type="button" data-key="home">● Home</button>
@@ -764,6 +777,44 @@ VIEWER_HTML = """<!DOCTYPE html>
         sendCmd({ type: "key", action: btn.dataset.key });
       });
     });
+
+    // Command-based typing: send the WHOLE string in one message; the
+    // phone inserts it via Accessibility setText/paste — no per-key taps.
+    const textInput = document.getElementById("textInput");
+    function sendText(mode) {
+      const val = textInput.value;
+      if (!val) return;
+      sendCmd({ type: "text", text: val, mode });
+      textInput.value = "";
+    }
+    document.getElementById("textForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendText("insert");
+    });
+    document.getElementById("textReplaceBtn").addEventListener("click", () => sendText("replace"));
+
+    // Command API for Muse: exact-coordinate instant tap / swipe / text /
+    // key, sent as ONE websocket command each — no slow visual clicking
+    // on the cast image, no per-key typing. Coordinates are DEVICE pixels
+    // (same space as the meta width/height), not canvas CSS pixels.
+    window.tcTap = (x, y) => sendCmd({ type: "tap", x: Math.round(x), y: Math.round(y), instant: true });
+    window.tcSwipe = (x1, y1, x2, y2, duration = 250) =>
+      sendCmd({ type: "swipe", x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), duration });
+    window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode });
+    window.tcKey = (action) => sendCmd({ type: "key", action });
+    // Batch: whole sequence in ONE command, phone executes back-to-back.
+    // tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300}])
+    window.tcBatch = (actions) => sendCmd({ type: "batch", actions });
+    // Fastest common flow: tap field + type whole text, one command.
+    window.tcTapText = (x, y, text, mode = "replace") =>
+      window.tcBatch([{ type: "tap", x: Math.round(x), y: Math.round(y) },
+                      { type: "text", text: String(text), mode }]);
+    document.getElementById("tapForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const x = parseFloat(document.getElementById("tapX").value);
+      const y = parseFloat(document.getElementById("tapY").value);
+      if (Number.isFinite(x) && Number.isFinite(y)) window.tcTap(x, y);
+    });
   </script>
 </body>
 </html>"""
@@ -945,7 +996,7 @@ def ws_viewer(ws, room_id):
                     if mtype == "handback":
                         _set_owner(room_id, "muse")
                         continue
-                    if mtype in ("tap", "swipe", "key"):
+                    if mtype in ("tap", "swipe", "key", "text", "batch"):
                         with rooms_lock:
                             owner = _control_state_locked(room_id)["owner"]
                         if owner == "mala":
