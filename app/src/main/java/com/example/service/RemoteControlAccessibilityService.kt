@@ -48,8 +48,23 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     val path = Path().apply { moveTo(safeX, safeY) }
     val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    dispatchWithTimeout(gesture, onDone)
+    dispatchWithWake(gesture, onDone)
     return true
+  }
+
+  /** If the display is off, wake it first and give the compositor a brief
+   * moment to light up; otherwise Android silently drops gestures. */
+  private fun dispatchWithWake(
+    gesture: GestureDescription,
+    onDone: ((Boolean) -> Unit)?,
+  ) {
+    val wasOff = !PowerWakeHelper.isScreenInteractive(this)
+    if (wasOff) {
+      PowerWakeHelper.wakeScreen(this)
+      mainHandler.postDelayed({ dispatchWithTimeout(gesture, onDone) }, WAKE_GESTURE_DELAY_MS)
+    } else {
+      dispatchWithTimeout(gesture, onDone)
+    }
   }
 
   /** Ack exactly once, and only on real completion/cancellation. If the
@@ -102,7 +117,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     val safeDuration = durationMs.coerceIn(180L, cap)
     val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    dispatchWithTimeout(gesture, onDone)
+    dispatchWithWake(gesture, onDone)
     return true
   }
 
@@ -292,8 +307,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
   }
 
   fun performNavAction(action: String): Boolean {
+    val normalized = action.lowercase()
+    if (normalized == "wake") {
+      return PowerWakeHelper.wakeScreen(this)
+    }
+    if (normalized == "power" && !PowerWakeHelper.isScreenInteractive(this)) {
+      return PowerWakeHelper.wakeScreen(this)
+    }
     val globalAction =
-      when (action.lowercase()) {
+      when (normalized) {
         "back" -> GLOBAL_ACTION_BACK
         "home" -> GLOBAL_ACTION_HOME
         "recents" -> GLOBAL_ACTION_RECENTS
@@ -313,6 +335,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
   }
 
   companion object {
+    private const val WAKE_GESTURE_DELAY_MS = 260L
+
     @Volatile
     var instance: RemoteControlAccessibilityService? = null
       private set

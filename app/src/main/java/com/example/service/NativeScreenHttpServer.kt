@@ -16,6 +16,8 @@ import org.json.JSONObject
 class NativeScreenHttpServer(
   private val onRemoteInputLog: (String) -> Unit,
   private val onStatsChanged: (clients: Int, fps: Float) -> Unit,
+  private val onWakeRequested: (() -> Boolean)? = null,
+  private val deviceStateProvider: (() -> Pair<Boolean, Boolean>)? = null,
 ) {
 
   private val running = AtomicBoolean(false)
@@ -134,6 +136,7 @@ class NativeScreenHttpServer(
           sendBytes(output, "200 OK", "text/html; charset=utf-8", WEB_REMOTE_HTML.toByteArray(StandardCharsets.UTF_8))
         }
         method == "GET" && path == "/status" -> {
+          val (screenOn, locked) = deviceStateProvider?.invoke() ?: (true to false)
           val json =
             JSONObject()
               .put("width", deviceWidth)
@@ -141,6 +144,8 @@ class NativeScreenHttpServer(
               .put("fps", String.format(java.util.Locale.US, "%.1f", measuredFps).toDouble())
               .put("clients", activeStreamClients.get())
               .put("accessibility_enabled", RemoteControlAccessibilityService.isConnected.value)
+              .put("screen_on", screenOn)
+              .put("locked", locked)
               .toString()
           sendBytes(output, "200 OK", "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8))
         }
@@ -215,6 +220,20 @@ class NativeScreenHttpServer(
   }
 
   private fun handleInputPost(rawJson: String): String {
+    val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
+    if (
+      parsed != null &&
+        parsed.optString("type") == "key" &&
+        parsed.optString("action").equals("wake", ignoreCase = true)
+    ) {
+      val ok =
+        onWakeRequested?.invoke()
+          ?: RemoteControlAccessibilityService.instance?.performNavAction("wake")
+          ?: false
+      if (ok) onRemoteInputLog("Browser Button -> WAKE")
+      return JSONObject().put("ok", ok).toString()
+    }
+
     val service = RemoteControlAccessibilityService.instance
     if (service == null) {
       return JSONObject()
@@ -224,7 +243,7 @@ class NativeScreenHttpServer(
     }
 
     return try {
-      val json = JSONObject(rawJson)
+      val json = parsed ?: JSONObject(rawJson)
       when (json.optString("type")) {
         "tap" -> {
           val x = json.optDouble("x", 0.0).toFloat().coerceIn(0f, (deviceWidth - 1).coerceAtLeast(1).toFloat())
@@ -349,7 +368,7 @@ class NativeScreenHttpServer(
       box-shadow: 0 12px 32px rgba(0,0,0,.55);
     }
     .nav {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; flex-shrink: 0;
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; flex-shrink: 0;
       padding-bottom: env(safe-area-inset-bottom, 0px);
     }
     .nav button {
@@ -378,6 +397,9 @@ class NativeScreenHttpServer(
     <div id="accessWarn" class="warn-banner">
       Touch control disabled: enable <strong>TermuxCast</strong> in Settings → Accessibility on the host phone.
     </div>
+    <div id="lockWarn" class="warn-banner">
+      Phone is locked / screen off. Tap <strong>Wake</strong> or click the screen to wake it up.
+    </div>
     <main id="stage" class="stage">
       <img id="screenFeed" src="/stream.mjpg" alt="Live Phone Screen" draggable="false" />
     </main>
@@ -386,6 +408,7 @@ class NativeScreenHttpServer(
       <button onclick="sendKey('home')">● Home</button>
       <button onclick="sendKey('recents')">■ Recents</button>
       <button onclick="sendKey('notifications')">▾ Shade</button>
+      <button id="powerBtn" onclick="sendPower()">☀ Wake</button>
     </nav>
   </div>
   <script>
@@ -394,7 +417,9 @@ class NativeScreenHttpServer(
     const resBadge = document.getElementById("resBadge");
     const fpsBadge = document.getElementById("fpsBadge");
     const accessWarn = document.getElementById("accessWarn");
-    let devW = 1080, devH = 2400, startPt = null;
+    const lockWarn = document.getElementById("lockWarn");
+    const powerBtn = document.getElementById("powerBtn");
+    let devW = 1080, devH = 2400, startPt = null, screenOn = true;
 
     async function refreshStatus() {
       try {
@@ -402,10 +427,17 @@ class NativeScreenHttpServer(
         const data = await res.json();
         devW = data.width || devW;
         devH = data.height || devH;
+        screenOn = data.screen_on !== false;
+        const locked = !!data.locked;
         resBadge.textContent = devW + " x " + devH;
-        fpsBadge.textContent = (data.fps || 0) + " FPS";
+        fpsBadge.textContent = !screenOn ? "OFF" : locked ? "LOCKED" : (data.fps || 0) + " FPS";
         accessWarn.classList.toggle("show", !data.accessibility_enabled);
+        lockWarn.classList.toggle("show", !screenOn || locked);
+        powerBtn.textContent = screenOn ? "⏻ Lock" : "☀ Wake";
       } catch (_) {}
+    }
+    function sendPower() {
+      sendKey(screenOn ? "power" : "wake");
     }
     refreshStatus();
     setInterval(refreshStatus, 2000);

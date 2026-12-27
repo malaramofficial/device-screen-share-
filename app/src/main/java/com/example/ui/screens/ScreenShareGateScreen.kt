@@ -100,7 +100,11 @@ fun ScreenShareGateScreen(
             putExtra(ScreenCastService.EXTRA_RELAY_URL, state.relayUrlInput)
             putExtra(ScreenCastService.EXTRA_RELAY_ROOM_ID, state.roomId)
           }
-        ContextCompat.startForegroundService(context, intent)
+        runCatching { ContextCompat.startForegroundService(context, intent) }
+          .onFailure { e ->
+            promptDeniedMessage =
+              "Could not start screen sharing service: ${e.localizedMessage ?: e.javaClass.simpleName}"
+          }
       } else {
         promptDeniedMessage =
           "Screen sharing permission is required to open TermuxCast. Tap below and select \"Start now\"."
@@ -108,8 +112,13 @@ fun ScreenShareGateScreen(
     }
 
   val launchProjectionConsent: () -> Unit = {
-    val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-    projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    runCatching {
+      val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+      projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }.onFailure { e ->
+      promptDeniedMessage =
+        "Screen capture prompt unavailable: ${e.localizedMessage ?: e.javaClass.simpleName}"
+    }
   }
 
   val notificationPermissionLauncher =
@@ -139,20 +148,25 @@ fun ScreenShareGateScreen(
     }
 
   val requestScreenShareGate: () -> Unit = {
-    if (
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
-          PackageManager.PERMISSION_GRANTED
-    ) {
-      audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-    } else if (
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-          PackageManager.PERMISSION_GRANTED
-    ) {
-      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    } else {
-      launchProjectionConsent()
+    runCatching {
+      if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+          ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+      ) {
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+      } else if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+          ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+      ) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      } else {
+        launchProjectionConsent()
+      }
+    }.onFailure { e ->
+      promptDeniedMessage =
+        "Permission prompt failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
     }
   }
 

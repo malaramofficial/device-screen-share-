@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.provider.Settings
+import androidx.core.net.toUri
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -40,6 +41,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -151,17 +153,26 @@ fun ControlStudioScreen(
             putExtra(ScreenCastService.EXTRA_RELAY_URL, state.relayUrlInput)
             putExtra(ScreenCastService.EXTRA_RELAY_ROOM_ID, state.roomId)
           }
-        ContextCompat.startForegroundService(context, intent)
-        onRefreshTelemetry()
-        onShowMessage("Screen Host started on ${state.nativeHostPrimaryUrl}")
+        runCatching { ContextCompat.startForegroundService(context, intent) }
+          .onSuccess {
+            onRefreshTelemetry()
+            onShowMessage("Screen Host started on ${state.nativeHostPrimaryUrl}")
+          }
+          .onFailure { e ->
+            onShowMessage("Could not start Screen Host: ${e.localizedMessage ?: e.javaClass.simpleName}")
+          }
       } else {
         onShowMessage("Screen capture permission was cancelled")
       }
     }
 
   val launchScreenCaptureConsent: () -> Unit = {
-    val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-    projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    runCatching {
+      val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+      projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }.onFailure { e ->
+      onShowMessage("Screen capture prompt unavailable: ${e.localizedMessage ?: e.javaClass.simpleName}")
+    }
   }
 
   val notificationPermissionLauncher =
@@ -188,7 +199,7 @@ fun ControlStudioScreen(
       Intent(context, ScreenCastService::class.java).apply {
         action = ScreenCastService.ACTION_STOP
       }
-    context.startService(intent)
+    runCatching { context.startService(intent) }
     onShowMessage("Screen Host stopped")
   }
 
@@ -211,6 +222,21 @@ fun ControlStudioScreen(
           val intent =
             Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
           runCatching { context.startActivity(intent) }
+        },
+        onOpenBatterySettings = {
+          val requestIntent =
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+              data = "package:${context.packageName}".toUri()
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          runCatching { context.startActivity(requestIntent) }
+            .onFailure {
+              val fallback =
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(
+                  Intent.FLAG_ACTIVITY_NEW_TASK
+                )
+              runCatching { context.startActivity(fallback) }
+            }
         },
         onCopyUrl = { url ->
           copyToClipboard(context, "TermuxCast URL", url)
@@ -478,6 +504,7 @@ private fun NativeHostCard(
   onStopHost: () -> Unit,
   onRefresh: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
+  onOpenBatterySettings: () -> Unit,
   onCopyUrl: (String) -> Unit,
   onShareUrl: (String) -> Unit,
 ) {
@@ -621,6 +648,42 @@ private fun NativeHostCard(
               contentDescription = "Refresh status",
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+          }
+        }
+      }
+
+      // Lock-Screen Keepalive & Battery Optimization Row
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        val unrestricted = state.telemetry.ignoringBatteryOptimizations
+        StatusPill(
+          label =
+            when {
+              isHosting && host.wakeLockActive && unrestricted -> "Lock-Screen: Active (Unrestricted)"
+              isHosting && host.wakeLockActive -> "Lock-Screen: CPU+Wi-Fi Lock Active"
+              unrestricted -> "Battery: Unrestricted"
+              else -> "Battery: Optimized (May sleep when locked)"
+            },
+          dotColor =
+            if (unrestricted || (isHosting && host.wakeLockActive)) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.tertiary,
+          modifier = Modifier.weight(1f),
+        )
+        if (!unrestricted) {
+          OutlinedButton(
+            onClick = onOpenBatterySettings,
+            modifier = Modifier.heightIn(min = 48.dp).testTag("allow_unrestricted_battery_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.BatteryChargingFull,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Unrestricted")
           }
         }
       }

@@ -79,6 +79,10 @@ class InternetRelayClient(
   @Volatile private var controlSocket: WebSocket? = null
   @Volatile private var onKeyframeRequested: (() -> Unit)? = null
   fun setKeyframeRequestHandler(h: () -> Unit) { onKeyframeRequested = h }
+  @Volatile private var onDeviceStateProvider: (() -> Pair<Boolean, Boolean>)? = null
+  fun setDeviceStateProvider(p: () -> Pair<Boolean, Boolean>) { onDeviceStateProvider = p }
+  @Volatile private var onWakeRequested: (() -> Boolean)? = null
+  fun setWakeRequestHandler(h: () -> Boolean) { onWakeRequested = h }
   @Volatile private var currentBaseUrl: String = ""
   @Volatile private var currentRoomId: String = ""
   @Volatile private var deviceWidth: Int = 1080
@@ -286,6 +290,9 @@ class InternetRelayClient(
               }
               startPingLoop(generation)
               openControlSocket(generation)
+              onDeviceStateProvider?.invoke()?.let { (screenOn, locked) ->
+                sendDeviceState(screenOn, locked)
+              }
               onFrameRequested()
             }
 
@@ -484,6 +491,20 @@ class InternetRelayClient(
     return ws.send(packet.toByteString(0, packet.size))
   }
 
+  fun sendDeviceState(screenOn: Boolean, locked: Boolean): Boolean {
+    val ws = currentSocket ?: return false
+    if (!active.get() || currentState.status != RelayConnectionStatus.CONNECTED) return false
+    return runCatching {
+      ws.send(
+        JSONObject()
+          .put("type", "device_state")
+          .put("screen_on", screenOn)
+          .put("locked", locked)
+          .toString()
+      )
+    }.getOrDefault(false)
+  }
+
   // ---- Receiving -----------------------------------------------------------
 
   private fun handleServerMessage(raw: String, onTerminal: ((String) -> Unit)? = null) {
@@ -503,10 +524,18 @@ class InternetRelayClient(
         "viewer_count" -> {
           val count = json.optInt("count", 0)
           mutateState { it.copy(viewerCount = count) }
-          if (count > 0) onFrameRequested()
+          if (count > 0) {
+            onDeviceStateProvider?.invoke()?.let { (screenOn, locked) ->
+              sendDeviceState(screenOn, locked)
+            }
+            onFrameRequested()
+          }
           return
         }
         "request_frame" -> {
+          onDeviceStateProvider?.invoke()?.let { (screenOn, locked) ->
+            sendDeviceState(screenOn, locked)
+          }
           onFrameRequested()
           onKeyframeRequested?.invoke()
           return
@@ -551,6 +580,16 @@ class InternetRelayClient(
           if (isExpired(json)) { ack( "expired"); return }
         }
         else -> return // unknown message type; ignore
+      }
+
+      // Allow waking the display even if Accessibility touch control is off.
+      if (type == "key" && json.optString("action", "").equals("wake", ignoreCase = true)) {
+        val ok = onWakeRequested?.invoke()
+          ?: RemoteControlAccessibilityService.instance?.performNavAction("wake")
+          ?: false
+        if (ok) onRemoteInputLog("Internet Button -> WAKE")
+        ack(if (ok) "executed" else "failed")
+        return
       }
 
       val service = RemoteControlAccessibilityService.instance

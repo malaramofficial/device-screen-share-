@@ -2,8 +2,6 @@ package com.example.data
 
 import android.content.Context
 import android.os.Build
-import android.util.DisplayMetrics
-import android.view.WindowManager
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
@@ -23,6 +21,7 @@ data class DeviceTelemetry(
   val androidRelease: String,
   val sdkInt: Int,
   val deviceModel: String,
+  val ignoringBatteryOptimizations: Boolean = true,
 )
 
 data class ServerFileAsset(
@@ -65,18 +64,7 @@ class TermuxBundleRepository(private val context: Context) {
       .build()
 
   fun readTelemetry(): DeviceTelemetry {
-    val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    val (width, height, dpi) =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val bounds = wm.currentWindowMetrics.bounds
-        val density = context.resources.displayMetrics.densityDpi
-        Triple(bounds.width(), bounds.height(), density)
-      } else {
-        @Suppress("DEPRECATION")
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
-        Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
-      }
+    val (width, height, dpi) = com.example.service.PowerWakeHelper.readSafeDisplayMetrics(context)
 
     val ips = detectLocalIpv4Candidates()
     return DeviceTelemetry(
@@ -88,6 +76,8 @@ class TermuxBundleRepository(private val context: Context) {
       androidRelease = Build.VERSION.RELEASE ?: "14",
       sdkInt = Build.VERSION.SDK_INT,
       deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+      ignoringBatteryOptimizations =
+        com.example.service.PowerWakeHelper.isIgnoringBatteryOptimizations(context),
     )
   }
 

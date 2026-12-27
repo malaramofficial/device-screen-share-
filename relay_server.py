@@ -18,6 +18,7 @@ latest_meta = {}                   # room_id -> {"width": int, "height": int}
 latest_frame = {}                  # room_id -> bytes (last JPEG frame)
 latest_video_config = {}           # room_id -> TCH1 config packet
 latest_video_key = {}              # room_id -> TCH1 keyframe packet
+latest_device_state = {}           # room_id -> {"screen_on": bool, "locked": bool}
 host_control_conns = {}            # room_id -> _HostConn (priority commands)
 viewer_control_conns = defaultdict(set)  # room_id -> set(_ViewerConn)
 # room_id -> {"owner": "muse"|"mala", "since": epoch_ms,
@@ -391,7 +392,7 @@ VIEWER_HTML = """<!DOCTYPE html>
       background: rgba(239,68,68,.2); border-color: var(--danger); color: #fecaca;
     }
     .nav {
-      display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; flex-shrink: 0;
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; flex-shrink: 0;
       padding-bottom: env(safe-area-inset-bottom, 0px);
     }
     .nav button {
@@ -448,6 +449,7 @@ VIEWER_HTML = """<!DOCTYPE html>
       <button type="button" data-key="home">● Home</button>
       <button type="button" data-key="recents">■ Recents</button>
       <button type="button" data-key="notifications">▾ Shade</button>
+      <button type="button" id="powerBtn" title="Screen Wake / Lock">☀ Wake</button>
       <button type="button" id="audioEnable">🔊 Audio</button>
     </nav>
   </div>
@@ -470,6 +472,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     const controlBanner = document.getElementById("controlBanner");
     const toast = document.getElementById("toast");
     const takeoverBtn = document.getElementById("takeoverBtn");
+    const powerBtn = document.getElementById("powerBtn");
 
     let ws = null;
     let cws = null; // priority command channel
@@ -478,6 +481,28 @@ VIEWER_HTML = """<!DOCTYPE html>
     let devW = 1080, devH = 2400;
     let hasFrame = false;
     let hostOnline = false;
+    let hostScreenOn = true;
+    let hostLocked = false;
+    function applyDeviceState(msg) {
+      const wasOff = !hostScreenOn;
+      hostScreenOn = msg.screen_on !== false;
+      hostLocked = !!msg.locked;
+      if (powerBtn) powerBtn.textContent = hostScreenOn ? "⏻ Lock" : "☀ Wake";
+      if (!hostScreenOn) {
+        fpsBadge.textContent = "OFF";
+        setState("Screen Off", "Phone screen is off",
+          "Device is locked/asleep. Tap Wake or click the screen to wake it up.");
+      } else if (wasOff) {
+        lastDrawnAt = Date.now();
+        needKey = true;
+        setState(hostLocked ? "Locked" : "Live");
+        requestKeyframeThrottled();
+      } else if (hostLocked && hostOnline) {
+        stateBadge.textContent = "Locked";
+      } else if (hostOnline && hasFrame) {
+        setState("Live");
+      }
+    }
     let startPt = null;
     let frameTimestamps = [];
     let isDrawing = false;
@@ -795,6 +820,9 @@ VIEWER_HTML = """<!DOCTYPE html>
             if (msg.type === "control_state") {
               applyControlState(msg.owner);
             }
+            if (msg.type === "device_state") {
+              applyDeviceState(msg);
+            }
             if (msg.type === "cmd_ack") {
               if (msg.status !== "queued") pendingCmds.delete(msg.id);
               showAck(msg.id, msg.status);
@@ -839,6 +867,7 @@ VIEWER_HTML = """<!DOCTYPE html>
               latencyBadge.textContent = `${rttEma} ms`;
             }
             if (msg.type === "control_state") applyControlState(msg.owner);
+            if (msg.type === "device_state") applyDeviceState(msg);
             if (msg.type === "cmd_ack") { if (msg.status !== "queued") pendingCmds.delete(msg.id); showAck(msg.id, msg.status); }
           } catch (_) {}
         };
@@ -857,8 +886,9 @@ VIEWER_HTML = """<!DOCTYPE html>
     }
     // Black/frozen auto-recover: no drawn frame for 3s -> fresh keyframe;
     // 8s -> reset decoder and reconnect (relay resends config+keyframe).
+    // Skip churn while the host phone's display is intentionally off/asleep.
     setInterval(() => {
-      if (!hostOnline) return;
+      if (!hostOnline || !hostScreenOn) return;
       const idle = Date.now() - lastDrawnAt;
       if (idle > 8000 && Date.now() - lastVideoRecoveryAt > 8000) {
         lastVideoRecoveryAt = Date.now();
@@ -980,6 +1010,12 @@ VIEWER_HTML = """<!DOCTYPE html>
         sendCmd({ type: "key", action: btn.dataset.key });
       });
     });
+    if (powerBtn) {
+      powerBtn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        sendCmd({ type: "key", action: hostScreenOn ? "power" : "wake" });
+      });
+    }
 
     // Command-based typing: send the WHOLE string in one message; the
     // phone inserts it via Accessibility setText/paste — no per-key taps.
@@ -1005,6 +1041,7 @@ VIEWER_HTML = """<!DOCTYPE html>
       sendCmd({ type: "swipe", x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), duration: Math.max(180, Math.min(600, duration)) });
     window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode, delay_ms: 0 });
     window.tcKey = (action) => sendCmd({ type: "key", action });
+    window.tcWake = () => sendCmd({ type: "key", action: "wake" });
     // Batch: whole sequence in ONE command, phone executes back-to-back.
     // tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300}])
     window.tcBatch = (actions) => sendCmd({ type: "batch", actions });
@@ -1110,6 +1147,12 @@ def _handle_ws_host(ws, room_id):
                         latest_meta[room_id] = {
                             "width": parsed["width"],
                             "height": parsed["height"]}
+                if isinstance(parsed, dict) and parsed.get("type") == "device_state":
+                    with rooms_lock:
+                        latest_device_state[room_id] = {
+                            "screen_on": bool(parsed.get("screen_on", True)),
+                            "locked": bool(parsed.get("locked", False)),
+                        }
                 if isinstance(parsed, dict) and parsed.get("type") in ("cmd_ack", "pong"):
                     _notify_viewers(room_id, msg)
                 else:
@@ -1140,6 +1183,7 @@ def _handle_ws_host(ws, room_id):
             is_current = host_conns.get(room_id) is conn
             if is_current:
                 host_conns.pop(room_id, None)
+                latest_device_state.pop(room_id, None)
             viewers = list(viewer_conns[room_id])
         conn.stop()
         if is_current:
@@ -1169,6 +1213,7 @@ def ws_viewer(ws, room_id):
         viewer_conns[room_id].add(conn)
         meta = latest_meta.get(room_id)
         cached_frame = latest_frame.get(room_id)
+        cached_device_state = latest_device_state.get(room_id)
         host = host_conns.get(room_id)
         count = len(viewer_conns[room_id])
         control_msg = json.dumps(_control_msg_locked(room_id))
@@ -1178,6 +1223,9 @@ def ws_viewer(ws, room_id):
     conn.enqueue_control(control_msg)
     conn.enqueue_control(json.dumps(
         {"type": "host_online" if host is not None else "host_offline"}))
+    if cached_device_state and host is not None:
+        conn.enqueue_control(json.dumps(
+            {"type": "device_state", **cached_device_state}))
     if cached_frame:
         conn.enqueue_frame(cached_frame)
     with rooms_lock:
