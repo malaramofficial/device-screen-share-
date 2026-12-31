@@ -75,7 +75,17 @@ private data class TopNavItem(
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    enableEdgeToEdge()
+    // Save any crash to a file so it can be shown instead of silent close.
+    val prev = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { t, e ->
+      runCatching {
+        java.io.File(filesDir, "crash-log.txt").writeText(
+          android.util.Log.getStackTraceString(e)
+        )
+      }
+      prev?.uncaughtException(t, e)
+    }
+    runCatching { enableEdgeToEdge() }
     setContent { TermuxCastTheme { TermuxCastApp() } }
   }
 }

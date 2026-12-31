@@ -195,7 +195,9 @@ class TermuxBundleRepository(private val context: Context) {
   }
 
   private fun readAsset(path: String): String {
-    return context.assets.open(path).bufferedReader().use { it.readText() }
+    return runCatching {
+      context.assets.open(path).bufferedReader().use { it.readText() }
+    }.getOrDefault("")
   }
 
   suspend fun probeServer(baseUrl: String): ServerProbeResult =

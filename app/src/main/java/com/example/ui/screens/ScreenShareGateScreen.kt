@@ -170,12 +170,8 @@ fun ScreenShareGateScreen(
     }
   }
 
-  LaunchedEffect(Unit) {
-    if (!autoPromptAttempted && !state.nativeHostState.isHosting) {
-      autoPromptAttempted = true
-      requestScreenShareGate()
-    }
-  }
+  // No auto-prompt on launch: permission chain on open crashed/closed the
+  // app on ColorOS. User taps the button below to start.
 
   Box(
     modifier =

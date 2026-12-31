@@ -95,15 +95,15 @@ class TermuxCastViewModel(application: Application) : AndroidViewModel(applicati
   private val _uiState: MutableStateFlow<TermuxCastUiState>
 
   init {
-    val telemetry = repository.readTelemetry()
-    val files = repository.loadBundledFiles()
-    val completed = repository.getCompletedStepIds()
+    val telemetry = runCatching { repository.readTelemetry() }.getOrDefault(com.example.data.DeviceTelemetry("127.0.0.1", listOf("127.0.0.1"), 1080, 2400, 420, "", 0, ""))
+    val files = runCatching { repository.loadBundledFiles() }.getOrDefault(emptyList())
+    val completed = runCatching { repository.getCompletedStepIds() }.getOrDefault(emptySet())
     val steps = buildSetupSteps(telemetry.localIp)
     val initialAccess =
       isAccessibilityEnabledInSettings() || RemoteControlAccessibilityService.isConnected.value
-    val savedRelayUrl = repository.getRelayUrl()
-    val savedRelayEnabled = repository.isRelayEnabled()
-    val savedRoomId = repository.getOrCreateRoomId()
+    val savedRelayUrl = runCatching { repository.getRelayUrl() }.getOrDefault("")
+    val savedRelayEnabled = runCatching { repository.isRelayEnabled() }.getOrDefault(true)
+    val savedRoomId = runCatching { repository.getOrCreateRoomId() }.getOrDefault("govinto")
 
     _uiState =
       MutableStateFlow(
