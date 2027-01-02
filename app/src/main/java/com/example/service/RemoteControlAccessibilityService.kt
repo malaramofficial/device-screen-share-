@@ -402,7 +402,11 @@ class RemoteControlAccessibilityService : AccessibilityService() {
    * at the start point first (Add Cube wants press, then move), and
    * [holdEndMs] keeps it still before lifting (confirm placement).
    * Linear path timing: no ease-out fling.
+   * The willContinue StrokeDescription constructor is API 26+; the
+   * chain branch below only runs on SDK >= O, older devices take the
+   * single-stroke fallback.
    */
+  @android.annotation.SuppressLint("NewApi")
   fun performDrag(
     points: List<Pair<Float, Float>>,
     durationMs: Long,
@@ -501,7 +505,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
    * segment goes out the moment the previous completes so Android
    * keeps the same finger down across the chain. A cancelled segment
    * is retried ONCE as a fresh stroke (new finger at the same path)
-   * instead of poisoning the rest of the chain. */
+   * instead of poisoning the rest of the chain.
+   * Only called from performDrag's SDK >= O chain branch. */
+  @android.annotation.SuppressLint("NewApi")
   private fun dispatchStrokeChain(
     segments: List<ChainSegment>,
     index: Int,
@@ -603,6 +609,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     moveTo(x, y); lineTo(x + 1f, y); lineTo(x, y)
   }
 
+  // willContinue StrokeDescription is API 26+; refused below that.
+  @android.annotation.SuppressLint("NewApi")
   fun touchDown(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
       onDone?.invoke(false); return false
