@@ -786,8 +786,10 @@ class InternetRelayClient(
               onRemoteInputLog("Internet Pinch")
             }
             "touch" -> {
-              // Live finger stream. Down/up ack on real completion;
-              // move acks immediately (it is queued into the chain).
+              // Live finger stream. Down acks when the finger lands,
+              // up acks at lift; move acks immediately (queued into
+              // the chain) and the viewer keeps them silent so they
+              // never overwrite the down/up badge.
               when (json.optString("phase")) {
                 "down" -> {
                   cancelPendingTaps()

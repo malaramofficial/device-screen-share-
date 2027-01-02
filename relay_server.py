@@ -206,6 +206,25 @@ class _HostConn:
         with self.cond:
             if self.closed:
                 return
+            # Live-drag moves supersede each other: drop queued older
+            # moves so down/up never wait behind stale positions.
+            try:
+                _p = json.loads(msg) if isinstance(msg, str) else None
+            except Exception:
+                _p = None
+            if (isinstance(_p, dict) and _p.get("type") == "touch"
+                    and _p.get("phase") == "move"):
+                kept = deque()
+                for old in self.control_q:
+                    try:
+                        _o = json.loads(old) if isinstance(old, str) else None
+                    except Exception:
+                        _o = None
+                    if (isinstance(_o, dict) and _o.get("type") == "touch"
+                            and _o.get("phase") == "move"):
+                        continue
+                    kept.append(old)
+                self.control_q = kept
             self.control_q.append(msg)
             self.cond.notify()
 
@@ -240,9 +259,11 @@ class _HostConn:
                 if isinstance(_exp, (int, float)):
                     _remain = int(_exp - _now_ms())
                     if _remain <= 0:
-                        _notify_viewers(self.room_id, json.dumps({
-                            "type": "cmd_ack", "id": _p.get("id"),
-                            "cmd": _p.get("type"), "status": "expired"}))
+                        if not (_p.get("type") == "touch"
+                                and _p.get("phase") == "move"):
+                            _notify_viewers(self.room_id, json.dumps({
+                                "type": "cmd_ack", "id": _p.get("id"),
+                                "cmd": _p.get("type"), "status": "expired"}))
                         continue
                     _p["ttl_ms"] = _remain
                     data = json.dumps(_p)
@@ -692,6 +713,7 @@ VIEWER_HTML = """<!DOCTYPE html>
 
     const ackBadge = document.getElementById("ackBadge");
     const pendingCmds = new Map();
+    const silentCmds = new Set(); // touch-move ids: ack never shown
     const terminalCmds = new Set();
     let cmdSeq = 0;
     window.tcLastAck = null;
@@ -728,14 +750,24 @@ VIEWER_HTML = """<!DOCTYPE html>
           : obj.type === "text" ? 3000
           : ["drag","pinch","longpress"].includes(obj.type)
             ? Math.min(15000, (obj.duration || 800) + 6000)
-          : obj.type === "touch" ? 6000 : 1500;
+          : obj.type === "touch"
+            ? (obj.phase === "up" ? 12000
+               : obj.phase === "down" ? 4000 : 2500)
+          : 1500;
         obj.expires_at = obj.sent_at + obj.ttl_ms;
-        pendingCmds.set(obj.id, obj.type);
-        showAck(obj.id, "queued");
-        setTimeout(() => {
-          // No ack != expired: it may have executed. Say so honestly.
-          if (pendingCmds.delete(obj.id)) showAck(obj.id, "unknown");
-        }, obj.ttl_ms + 2500);
+        if (obj.type === "touch" && obj.phase === "move") {
+          // Moves stream ~20/s; their acks must not flicker over the
+          // down/up result. The up ack is the drag's verdict.
+          silentCmds.add(obj.id);
+          if (silentCmds.size > 300) silentCmds.delete(silentCmds.values().next().value);
+        } else {
+          pendingCmds.set(obj.id, obj.type);
+          showAck(obj.id, "queued");
+          setTimeout(() => {
+            // No ack != expired: it may have executed. Say so honestly.
+            if (pendingCmds.delete(obj.id)) showAck(obj.id, "unknown");
+          }, obj.ttl_ms + 2500);
+        }
       }
       sock.send(JSON.stringify(obj));
       return obj.id || null;
@@ -884,7 +916,7 @@ VIEWER_HTML = """<!DOCTYPE html>
             }
             if (msg.type === "cmd_ack") {
               if (msg.status !== "queued") pendingCmds.delete(msg.id);
-              showAck(msg.id, msg.status);
+              if (!silentCmds.has(msg.id)) showAck(msg.id, msg.status);
             }
             if (msg.type === "control_blocked") {
               controlBanner.classList.remove("hidden", "flash");
@@ -927,7 +959,7 @@ VIEWER_HTML = """<!DOCTYPE html>
             }
             if (msg.type === "control_state") applyControlState(msg.owner);
             if (msg.type === "device_state") applyDeviceState(msg);
-            if (msg.type === "cmd_ack") { if (msg.status !== "queued") pendingCmds.delete(msg.id); showAck(msg.id, msg.status); }
+            if (msg.type === "cmd_ack") { if (msg.status !== "queued") pendingCmds.delete(msg.id); if (!silentCmds.has(msg.id)) showAck(msg.id, msg.status); }
           } catch (_) {}
         };
         cws.onclose = () => { cws = null; setTimeout(connectControl, 2000); };
@@ -1046,6 +1078,15 @@ VIEWER_HTML = """<!DOCTYPE html>
     let pinchStart = null;
     let lastMoveSentAt = 0;
     let lastMovePt = null;
+    let pendingMovePt = null;
+    let moveTimer = null;
+    function flushPendingMove() {
+      moveTimer = null;
+      if (!pendingMovePt || !dragMode || !startPt) { pendingMovePt = null; return; }
+      const pt = pendingMovePt; pendingMovePt = null;
+      lastMoveSentAt = performance.now(); lastMovePt = pt;
+      sendCmd({ type: "touch", phase: "move", x: pt.x, y: pt.y });
+    }
 
     function pinchGeometry() {
       const pts = [...activePointers.values()];
@@ -1087,13 +1128,14 @@ VIEWER_HTML = """<!DOCTYPE html>
       const pt = toDevice(e.clientX, e.clientY);
       rec.cx = e.clientX; rec.cy = e.clientY; rec.x = pt.x; rec.y = pt.y;
       if (activePointers.size >= 2 || !dragMode || !startPt) return;
-      const now = performance.now();
-      // Stream at most every 30 ms and only on real movement; the
-      // phone chains segments, so this stays one held finger.
-      if (now - lastMoveSentAt < 30) return;
-      if (lastMovePt && Math.hypot(pt.x - lastMovePt.x, pt.y - lastMovePt.y) < 2) return;
-      lastMoveSentAt = now; lastMovePt = pt;
-      sendCmd({ type: "touch", phase: "move", x: pt.x, y: pt.y });
+      if (lastMovePt && Math.hypot(pt.x - lastMovePt.x, pt.y - lastMovePt.y) < 2
+          && !pendingMovePt) return;
+      // Coalesce to the LATEST point at most every 50 ms: stale moves
+      // only delay the touch-up behind them in every queue.
+      pendingMovePt = pt;
+      const wait = 50 - (performance.now() - lastMoveSentAt);
+      if (wait <= 0) flushPendingMove();
+      else if (!moveTimer) moveTimer = setTimeout(flushPendingMove, wait);
     });
     function pointerEnd(e, cancelled) {
       const wasPinch = activePointers.size >= 2 && pinchStart;
@@ -1122,6 +1164,8 @@ VIEWER_HTML = """<!DOCTYPE html>
       const end = toDevice(e.clientX, e.clientY);
       const heldMs = Math.round(performance.now() - startPt.t);
       if (dragMode) {
+        if (moveTimer) { clearTimeout(moveTimer); moveTimer = null; }
+        pendingMovePt = null;
         sendCmd({ type: "touch", phase: "up", x: end.x, y: end.y });
       } else if (cancelled) {
         // nothing

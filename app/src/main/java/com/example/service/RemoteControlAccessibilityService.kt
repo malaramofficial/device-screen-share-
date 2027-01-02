@@ -441,10 +441,10 @@ class RemoteControlAccessibilityService : AccessibilityService() {
       }
       var stroke = GestureDescription.StrokeDescription(
         holdPath, 0L, maxOf(holdStart, 60L), true)
-      val segments = mutableListOf<Pair<GestureDescription.StrokeDescription, Long>>()
-      segments.add(stroke to maxOf(holdStart, 60L))
+      val segments = mutableListOf<ChainSegment>()
+      segments.add(ChainSegment(stroke, holdPath, maxOf(holdStart, 60L), true))
       stroke = stroke.continueStroke(path, 0L, moveDur, holdEnd > 0L)
-      segments.add(stroke to moveDur)
+      segments.add(ChainSegment(stroke, path, moveDur, holdEnd > 0L))
       if (holdEnd > 0L) {
         val endPath = Path().apply {
           moveTo(last.first.coerceAtLeast(0f), last.second.coerceAtLeast(0f))
@@ -452,7 +452,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             last.second.coerceAtLeast(0f))
         }
         stroke = stroke.continueStroke(endPath, 0L, holdEnd, false)
-        segments.add(stroke to holdEnd)
+        segments.add(ChainSegment(stroke, endPath, holdEnd, false))
       }
       dispatchStrokeChain(segments, 0, onDone)
       return true
@@ -463,26 +463,65 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     return true
   }
 
+  private data class ChainSegment(
+    val stroke: GestureDescription.StrokeDescription,
+    val path: Path,
+    val durationMs: Long,
+    val willContinue: Boolean,
+  )
+
+  /**
+   * Dispatch one chain segment with NO ack-timeout and no extra main
+   * -thread hop when already on main. The old dispatchWithTimeout
+   * reported failure after dur+3s even if the gesture was still
+   * running; the chain then dispatched the next segment on top of a
+   * live gesture, Android cancelled one of them, and every later
+   * continueStroke failed too — drag died mid-way with a false
+   * "nahi hua" while taps (single short gesture) kept working.
+   * Chain segments must report only the real system callback.
+   */
+  private fun dispatchChainGesture(
+    gesture: GestureDescription,
+    onDone: (Boolean) -> Unit,
+  ) {
+    val run = Runnable {
+      val done = java.util.concurrent.atomic.AtomicBoolean(false)
+      fun finish(ok: Boolean) { if (done.compareAndSet(false, true)) onDone(ok) }
+      val cb = object : GestureResultCallback() {
+        override fun onCompleted(g: GestureDescription?) { finish(true) }
+        override fun onCancelled(g: GestureDescription?) { finish(false) }
+      }
+      if (!dispatchGesture(gesture, cb, mainHandler)) finish(false)
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) run.run()
+    else mainHandler.post(run)
+  }
+
   /** Dispatch continued-stroke segments one after another; each next
    * segment goes out the moment the previous completes so Android
-   * keeps the same finger down across the chain. */
+   * keeps the same finger down across the chain. A cancelled segment
+   * is retried ONCE as a fresh stroke (new finger at the same path)
+   * instead of poisoning the rest of the chain. */
   private fun dispatchStrokeChain(
-    segments: List<Pair<GestureDescription.StrokeDescription, Long>>,
+    segments: List<ChainSegment>,
     index: Int,
     onDone: ((Boolean) -> Unit)?,
+    retried: Boolean = false,
   ) {
     if (index >= segments.size) { onDone?.invoke(true); return }
-    val (stroke, dur) = segments[index]
+    val seg = segments[index]
+    val stroke =
+      if (retried) GestureDescription.StrokeDescription(
+        seg.path, 0L, seg.durationMs, seg.willContinue)
+      else seg.stroke
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    val isLast = index == segments.size - 1
-    dispatchGestureTimed(gesture, dur + 3_000L) { ok ->
-      if (!ok) {
-        if (isLast) onDone?.invoke(false)
-        else dispatchStrokeChain(segments, index + 1, onDone)
-      } else if (isLast) {
-        onDone?.invoke(true)
-      } else {
-        dispatchStrokeChain(segments, index + 1, onDone)
+    dispatchChainGesture(gesture) { ok ->
+      when {
+        ok -> dispatchStrokeChain(segments, index + 1, onDone)
+        !retried -> mainHandler.postDelayed(
+          { dispatchStrokeChain(segments, index, onDone, retried = true) },
+          120L)
+        else -> onDone?.invoke(false)
       }
     }
   }
@@ -525,11 +564,20 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     return true
   }
 
-  // ---- Live streamed finger -------------------------------------------
+  // ---- Live streamed finger (v1.3 chain-hardened) ---------------------
   // Viewer sends touch down/move/up as the mouse moves; segments are
-  // chained with continueStroke so Blender sees ONE held finger that
-  // follows in near real time, including holding still mid-drag
-  // (keepalive hold segments) and lifting exactly on release.
+  // chained with continueStroke so Blender sees ONE held finger.
+  // v1.2 failure: pausing mid-drag fired a keepalive segment whose
+  // path had ZERO length (moveTo + lineTo the same point); Android
+  // cancelled it, the session was marked failed forever, and every
+  // later continueStroke from the cancelled stroke failed too — the
+  // drag died and the up-ack said "nahi hua" even though the first
+  // part of the drag had worked. Fixes: hold segments wiggle 1px,
+  // a cancelled segment recovers with a fresh finger at the current
+  // point instead of poisoning the session, segments are coalesced
+  // to >=90ms (fewer chain links to break), down acks when the finger
+  // lands (not at session end), and the final ack is honest: it
+  // fails only if NO segment ever completed.
 
   private class TouchSession(
     var lastStroke: GestureDescription.StrokeDescription?,
@@ -538,33 +586,50 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     val pending = ArrayDeque<Pair<Float, Float>>()
     var inFlight = false
     var ended = false
-    var failed = false
-    var onDone: ((Boolean) -> Unit)? = null
+    var anySegmentOk = false
+    var recoveries = 0
+    var downDone: ((Boolean) -> Unit)? = null
+    var upDone: ((Boolean) -> Unit)? = null
     var lastFlushAt = 0L
+    var lastActivityAt = 0L
+    var flushScheduled = false
   }
 
   private var touchSession: TouchSession? = null
+
+  /** Hold-still path with real length: 1px out and back. A zero-length
+   * path segment gets cancelled by Android and breaks the chain. */
+  private fun holdPath(x: Float, y: Float): Path = Path().apply {
+    moveTo(x, y); lineTo(x + 1f, y); lineTo(x, y)
+  }
 
   fun touchDown(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
       onDone?.invoke(false); return false
     }
     // A stale session (viewer crashed mid-drag) must not wedge input.
-    touchSession?.let { endTouchSession(it, force = true) }
+    touchSession?.let { endTouchSession(it) }
     val sx = x.coerceAtLeast(0f); val sy = y.coerceAtLeast(0f)
     val session = TouchSession(null, sx, sy)
-    session.onDone = onDone
+    session.downDone = onDone
+    val now = android.os.SystemClock.elapsedRealtime()
+    session.lastFlushAt = now
+    session.lastActivityAt = now
     touchSession = session
-    val path = Path().apply { moveTo(sx, sy); lineTo(sx + 1f, sy) }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, 160L, true)
+    val stroke = GestureDescription.StrokeDescription(
+      holdPath(sx, sy), 0L, 160L, true)
     session.lastStroke = stroke
     session.inFlight = true
-    session.lastFlushAt = android.os.SystemClock.elapsedRealtime()
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    dispatchGestureTimed(gesture, 3_000L) { ok ->
+    dispatchChainGesture(gesture) { ok ->
       session.inFlight = false
-      if (!ok) session.failed = true
-      flushTouch(session)
+      if (ok) session.anySegmentOk = true
+      // Ack the DOWN now that the finger has landed; v1.2 held this
+      // ack until session end, so a long drag looked unanswered.
+      session.downDone?.invoke(ok || session.anySegmentOk)
+      session.downDone = null
+      if (!ok && !session.ended) recoverTouch(session)
+      else flushTouch(session)
       scheduleTouchKeepalive(session)
     }
     return true
@@ -573,6 +638,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
   fun touchMove(x: Float, y: Float): Boolean {
     val session = touchSession ?: return false
     if (session.ended) return false
+    session.lastActivityAt = android.os.SystemClock.elapsedRealtime()
     session.pending.addLast(
       x.coerceAtLeast(0f) to y.coerceAtLeast(0f))
     // Cap backlog: if the network bursts, keep the newest points only;
@@ -584,42 +650,85 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
   fun touchUp(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
     val session = touchSession ?: run { onDone?.invoke(false); return false }
+    session.lastActivityAt = android.os.SystemClock.elapsedRealtime()
     session.pending.addLast(
       x.coerceAtLeast(0f) to y.coerceAtLeast(0f))
     session.ended = true
-    if (onDone != null) {
-      val prev = session.onDone
-      session.onDone = { ok -> prev?.invoke(ok); onDone(ok) }
-    }
+    if (onDone != null) session.upDone = onDone
     flushTouch(session)
     return true
   }
 
   /** Cancel any live finger (takeover / disconnect): lift it now. */
   fun cancelTouch() {
-    touchSession?.let { endTouchSession(it, force = true) }
+    touchSession?.let { endTouchSession(it) }
   }
 
-  private fun endTouchSession(session: TouchSession, force: Boolean) {
-    if (touchSession === session) touchSession = null
-    if (!force) return
+  private fun endTouchSession(session: TouchSession) {
     session.ended = true
     session.pending.clear()
     flushTouch(session)
   }
 
+  private fun finishTouchSession(session: TouchSession, ok: Boolean) {
+    if (touchSession === session) touchSession = null
+    session.downDone?.invoke(ok); session.downDone = null
+    session.upDone?.invoke(ok); session.upDone = null
+  }
+
+  /** A segment was cancelled (system took the gesture, another gesture
+   * overlapped, main thread stalled past the continue window...).
+   * Put a FRESH finger down at the current point and keep going;
+   * Blender sees a brief lift, not a dead drag. */
+  @android.annotation.SuppressLint("NewApi")
+  private fun recoverTouch(session: TouchSession) {
+    if (session.ended) { flushTouch(session); return }
+    if (session.recoveries >= 30) {
+      finishTouchSession(session, session.anySegmentOk)
+      return
+    }
+    session.recoveries++
+    mainHandler.postDelayed({
+      if (touchSession !== session || session.ended || session.inFlight) {
+        flushTouch(session); return@postDelayed
+      }
+      val stroke = GestureDescription.StrokeDescription(
+        holdPath(session.lastX, session.lastY), 0L, 140L, true)
+      session.lastStroke = stroke
+      session.inFlight = true
+      session.lastFlushAt = android.os.SystemClock.elapsedRealtime()
+      val gesture = GestureDescription.Builder().addStroke(stroke).build()
+      dispatchChainGesture(gesture) { ok ->
+        session.inFlight = false
+        if (ok) {
+          session.anySegmentOk = true
+          flushTouch(session)
+        } else {
+          recoverTouch(session)
+        }
+      }
+    }, 120L)
+  }
+
   private fun scheduleTouchKeepalive(session: TouchSession) {
     mainHandler.postDelayed({
       if (touchSession !== session || session.ended) return@postDelayed
-      val idle = android.os.SystemClock.elapsedRealtime() - session.lastFlushAt
-      if (!session.inFlight && session.pending.isEmpty() && idle >= 140L) {
-        // Hold still: tiny segment keeps the finger down while the
+      val now = android.os.SystemClock.elapsedRealtime()
+      // Stuck-finger guard: no move/up for 20s (viewer died, up expired
+      // in a queue) — lift instead of holding Blender hostage.
+      if (now - session.lastActivityAt > 20_000L) {
+        endTouchSession(session)
+        return@postDelayed
+      }
+      val idle = now - session.lastFlushAt
+      if (!session.inFlight && session.pending.isEmpty() && idle >= 100L) {
+        // Hold still: wiggle segment keeps the finger down while the
         // viewer mouse is not moving (Blender drag pause / long press).
         session.pending.addLast(session.lastX to session.lastY)
         flushTouch(session)
       }
       scheduleTouchKeepalive(session)
-    }, 160L)
+    }, 120L)
   }
 
   // continueStroke is API 26+; touchDown() already refuses below that.
@@ -630,30 +739,49 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     if (session.pending.isEmpty()) {
       if (session.ended) {
         // Final lift segment at the resting point.
-        val path = Path().apply {
-          moveTo(session.lastX, session.lastY)
-          lineTo(session.lastX + 1f, session.lastY)
-        }
-        val stroke = prevStroke.continueStroke(path, 0L, 60L, false)
+        val stroke = prevStroke.continueStroke(
+          holdPath(session.lastX, session.lastY), 0L, 60L, false)
         session.lastStroke = stroke
         session.inFlight = true
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGestureTimed(gesture, 3_000L) { ok ->
+        dispatchChainGesture(gesture) { ok ->
           session.inFlight = false
-          if (touchSession === session) touchSession = null
-          session.onDone?.invoke(ok && !session.failed)
+          // The drag effect already happened if any segment landed;
+          // a cancelled final lift still lifts the finger.
+          finishTouchSession(session, ok || session.anySegmentOk)
         }
+      }
+      return
+    }
+    // Coalesce: segments shorter than ~90ms mean many chain links per
+    // second, each a chance to break. Wait a beat and send one segment
+    // with all points gathered meanwhile (up flushes immediately).
+    val now0 = android.os.SystemClock.elapsedRealtime()
+    val sinceFlush = now0 - session.lastFlushAt
+    if (!session.ended && sinceFlush < 90L) {
+      if (!session.flushScheduled) {
+        session.flushScheduled = true
+        mainHandler.postDelayed({
+          session.flushScheduled = false
+          flushTouch(session)
+        }, 90L - sinceFlush)
       }
       return
     }
     val points = mutableListOf<Pair<Float, Float>>()
     while (session.pending.isNotEmpty()) points.add(session.pending.removeFirst())
-    val path = Path().apply {
-      moveTo(session.lastX, session.lastY)
-      for (p in points) lineTo(p.first, p.second)
+    val allSame = points.all {
+      it.first == session.lastX && it.second == session.lastY
     }
+    val path =
+      if (allSame) holdPath(session.lastX, session.lastY)
+      else Path().apply {
+        moveTo(session.lastX, session.lastY)
+        for (p in points) lineTo(p.first, p.second)
+      }
     val now = android.os.SystemClock.elapsedRealtime()
-    val elapsed = (now - session.lastFlushAt).coerceIn(50L, 450L)
+    val elapsed =
+      if (allSame) 180L else (now - session.lastFlushAt).coerceIn(90L, 500L)
     session.lastFlushAt = now
     val last = points[points.size - 1]
     session.lastX = last.first; session.lastY = last.second
@@ -662,14 +790,20 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     session.lastStroke = stroke
     session.inFlight = true
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
-    dispatchGestureTimed(gesture, elapsed + 3_000L) { ok ->
+    dispatchChainGesture(gesture) { ok ->
       session.inFlight = false
-      if (!ok) session.failed = true
-      if (session.ended && session.pending.isEmpty()) {
-        if (touchSession === session) touchSession = null
-        session.onDone?.invoke(ok && !session.failed)
+      if (ok) {
+        session.anySegmentOk = true
+        if (session.ended && session.pending.isEmpty()) {
+          finishTouchSession(session, true)
+        } else {
+          flushTouch(session)
+        }
+      } else if (session.ended) {
+        // Cancelled final segment: finger is up either way.
+        finishTouchSession(session, session.anySegmentOk)
       } else {
-        flushTouch(session)
+        recoverTouch(session)
       }
     }
   }
