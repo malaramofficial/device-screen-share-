@@ -551,7 +551,8 @@ class InternetRelayClient(
           }
           return
         }
-        "tap", "swipe", "key", "text", "batch" -> {
+        "tap", "swipe", "key", "text", "batch", "drag", "longpress",
+          "doubletap", "pinch", "touch", "ime_key", "ime_text" -> {
           // Defense in depth: the relay already drops viewer commands while
           // Mala has taken over, but never execute one that somehow arrives.
           if (controlOwner == InternetRelayState.OWNER_MALA) {
@@ -617,7 +618,8 @@ class InternetRelayClient(
           // makes the batch failed. (Was: immediate false "executed".)
           val total = (0 until actions.length().coerceAtMost(50)).count {
             actions.optJSONObject(it)?.optString("type") in
-              listOf("tap", "swipe", "key", "text")
+              listOf("tap", "swipe", "key", "text", "drag", "longpress",
+              "doubletap", "pinch", "ime_key", "ime_text")
           }
           if (total == 0) { ack("failed"); return }
           val remaining = java.util.concurrent.atomic.AtomicInteger(total)
@@ -633,7 +635,8 @@ class InternetRelayClient(
             val action = actions.optJSONObject(i) ?: continue
             when (action.optString("type")) {
               "wait" -> offsetMs += action.optLong("ms", 0L).coerceIn(0L, 10_000L)
-              "tap", "swipe", "key", "text" -> {
+              "tap", "swipe", "key", "text", "drag", "longpress",
+                "doubletap", "pinch", "ime_key", "ime_text" -> {
                 if (action.optString("type") == "tap" && !action.has("instant")) {
                   action.put("instant", true)
                 }
@@ -664,7 +667,8 @@ class InternetRelayClient(
                 // has had time to land (text focus delay / swipe time).
                 offsetMs += when (action.optString("type")) {
                   "text" -> action.optLong("delay_ms", 90L) + 60L
-                  "swipe" -> action.optLong("duration", 220L) + 40L
+                  "swipe", "drag", "pinch", "longpress" ->
+                    action.optLong("duration", 220L) + 40L
                   "tap" -> 70L
                   else -> 40L
                 }
@@ -717,6 +721,122 @@ class InternetRelayClient(
           onRemoteInputLog(
             "Internet Swipe -> (${x1.toInt()},${y1.toInt()}) to (${x2.toInt()},${y2.toInt()})"
           )
+        }
+        "drag", "longpress", "doubletap", "pinch", "touch",
+        "ime_key", "ime_text" -> {
+          // Blender-grade input (v1.2): real held-finger drag (recorded
+          // or live-streamed), long press, double tap, two-finger
+          // pinch/pan/rotate, and IME keys for shortcuts/numbers.
+          val maxW = (deviceWidth - 1).coerceAtLeast(1).toFloat()
+          val maxH = (deviceHeight - 1).coerceAtLeast(1).toFloat()
+          fun cx(v: Double) = v.toFloat().coerceIn(0f, maxW)
+          fun cy(v: Double) = v.toFloat().coerceIn(0f, maxH)
+          when (type) {
+            "drag" -> {
+              cancelPendingTaps()
+              val arr = json.optJSONArray("points")
+              val pts = mutableListOf<Pair<Float, Float>>()
+              if (arr != null) {
+                for (i in 0 until minOf(arr.length(), 500)) {
+                  val p = arr.optJSONArray(i) ?: continue
+                  if (p.length() >= 2) {
+                    pts.add(cx(p.optDouble(0)) to cy(p.optDouble(1)))
+                  }
+                }
+              }
+              if (pts.isEmpty()) { ack("failed") } else {
+                service.performDrag(
+                  pts,
+                  json.optLong("duration", 800L),
+                  json.optLong("hold_start_ms", 0L),
+                  json.optLong("hold_end_ms", 0L),
+                ) { ok -> ack(if (ok) "executed" else "failed") }
+                onRemoteInputLog(
+                  "Internet Drag -> ${pts.size} points, " +
+                    "${json.optLong("duration", 800L)}ms")
+              }
+            }
+            "longpress" -> {
+              cancelPendingTaps()
+              service.performLongPress(
+                cx(json.optDouble("x")), cy(json.optDouble("y")),
+                json.optLong("duration", 900L),
+              ) { ok -> ack(if (ok) "executed" else "failed") }
+              onRemoteInputLog("Internet LongPress")
+            }
+            "doubletap" -> {
+              cancelPendingTaps()
+              service.performDoubleTap(
+                cx(json.optDouble("x")), cy(json.optDouble("y")),
+              ) { ok -> ack(if (ok) "executed" else "failed") }
+              onRemoteInputLog("Internet DoubleTap")
+            }
+            "pinch" -> {
+              cancelPendingTaps()
+              service.performPinch(
+                cx(json.optDouble("cx", deviceWidth / 2.0)),
+                cy(json.optDouble("cy", deviceHeight / 2.0)),
+                json.optDouble("start_dist", 220.0).toFloat(),
+                json.optDouble("end_dist", 440.0).toFloat(),
+                json.optDouble("pan_dx", 0.0).toFloat(),
+                json.optDouble("pan_dy", 0.0).toFloat(),
+                json.optDouble("rotate_deg", 0.0).toFloat(),
+                json.optLong("duration", 650L),
+              ) { ok -> ack(if (ok) "executed" else "failed") }
+              onRemoteInputLog("Internet Pinch")
+            }
+            "touch" -> {
+              // Live finger stream. Down/up ack on real completion;
+              // move acks immediately (it is queued into the chain).
+              when (json.optString("phase")) {
+                "down" -> {
+                  cancelPendingTaps()
+                  service.touchDown(
+                    cx(json.optDouble("x")), cy(json.optDouble("y")),
+                  ) { ok -> ack(if (ok) "executed" else "failed") }
+                }
+                "move" -> {
+                  val ok = service.touchMove(
+                    cx(json.optDouble("x")), cy(json.optDouble("y")))
+                  ack(if (ok) "executed" else "failed")
+                }
+                "up" -> {
+                  service.touchUp(
+                    cx(json.optDouble("x")), cy(json.optDouble("y")),
+                  ) { ok -> ack(if (ok) "executed" else "failed") }
+                }
+                else -> ack("failed")
+              }
+            }
+            "ime_key" -> {
+              val ime = TermuxCastImeService.instance
+              if (ime == null) {
+                onRemoteInputLog(
+                  "Internet Key FAILED — TermuxCast Keyboard chalu/select nahi hai")
+                ack("failed")
+              } else {
+                val ok = ime.sendNamedKey(
+                  json.optString("key"), json.optString("mods"))
+                onRemoteInputLog(
+                  "Internet Key -> ${json.optString("key")} " +
+                    if (ok) "ok" else "FAILED")
+                ack(if (ok) "executed" else "failed")
+              }
+            }
+            "ime_text" -> {
+              val text = json.optString("text", "").take(1000)
+              val ime = TermuxCastImeService.instance
+              val ok = when {
+                text.isEmpty() -> false
+                ime != null -> ime.commitText(text)
+                else -> service.performTextInput(text, "insert")
+              }
+              onRemoteInputLog(
+                "Internet IME text -> ${text.length} chars " +
+                  if (ok) "ok" else "FAILED")
+              ack(if (ok) "executed" else "failed")
+            }
+          }
         }
         "key" -> {
           // Nav keys execute immediately (no tap-style delay).
@@ -781,6 +901,7 @@ class InternetRelayClient(
       // Anything queued just before takeover must not fire under Mala's hands.
       cancelPendingTaps()
       cancelScheduledCommands()
+      RemoteControlAccessibilityService.instance?.cancelTouch()
       onRemoteInputLog("Takeover: Mala खुद चला रहे हैं — Muse रुका है")
     } else {
       onRemoteInputLog("Handback: control वापस Muse के पास")

@@ -73,6 +73,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
   private fun dispatchWithTimeout(
     gesture: GestureDescription,
     onDone: ((Boolean) -> Unit)?,
+    timeoutMs: Long = 1500L,
   ) {
     mainHandler.post {
       if (onDone == null) {
@@ -85,7 +86,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         override fun onCompleted(g: GestureDescription?) { finish(true) }
         override fun onCancelled(g: GestureDescription?) { finish(false) }
       }
-      mainHandler.postDelayed({ finish(false) }, 1500L)
+      mainHandler.postDelayed({ finish(false) }, timeoutMs)
       if (!dispatchGesture(gesture, cb, mainHandler)) finish(false)
     }
   }
@@ -332,6 +333,345 @@ class RemoteControlAccessibilityService : AccessibilityService() {
       performGlobalAction(globalAction)
     }
     return true
+  }
+
+  // ---- Blender-grade input (v1.2) -------------------------------------
+  // Tap alone cannot drive Blender: Add Cube, grab/move, scale handles
+  // and viewport orbit all need a finger that goes down, STAYS down,
+  // moves slowly and lifts at the end. The old swipe was a capped
+  // 180-700 ms ease-out fling, so a 3 s drag arrived as a flick and
+  // Blender ignored it. The methods below are the real thing:
+  //   performDrag      - recorded path replayed at real duration
+  //   touchDown/Move/Up- live streamed finger (continueStroke chain)
+  //   performLongPress / performDoubleTap / performPinch (2 fingers)
+
+  private fun dispatchGestureTimed(
+    gesture: GestureDescription,
+    timeoutMs: Long,
+    onDone: ((Boolean) -> Unit)?,
+  ) {
+    val wasOff = !PowerWakeHelper.isScreenInteractive(this)
+    if (wasOff) {
+      PowerWakeHelper.wakeScreen(this)
+      mainHandler.postDelayed(
+        { dispatchWithTimeout(gesture, onDone, timeoutMs) },
+        WAKE_GESTURE_DELAY_MS)
+    } else {
+      dispatchWithTimeout(gesture, onDone, timeoutMs)
+    }
+  }
+
+  /** Press and hold without moving (Blender: pie menus, drag start). */
+  fun performLongPress(
+    x: Float, y: Float, durationMs: Long,
+    onDone: ((Boolean) -> Unit)? = null,
+  ): Boolean {
+    val dur = durationMs.coerceIn(300L, 10_000L)
+    val path = Path().apply {
+      moveTo(x.coerceAtLeast(0f), y.coerceAtLeast(0f))
+    }
+    val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
+    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    dispatchGestureTimed(gesture, dur + 3_000L, onDone)
+    return true
+  }
+
+  fun performDoubleTap(
+    x: Float, y: Float,
+    onDone: ((Boolean) -> Unit)? = null,
+  ): Boolean {
+    val sx = x.coerceAtLeast(0f); val sy = y.coerceAtLeast(0f)
+    fun tapOnce(next: (Boolean) -> Unit) {
+      val path = Path().apply { moveTo(sx, sy) }
+      val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+      val gesture = GestureDescription.Builder().addStroke(stroke).build()
+      dispatchGestureTimed(gesture, 1_500L) { ok -> next(ok) }
+    }
+    tapOnce { first ->
+      mainHandler.postDelayed({
+        tapOnce { second -> onDone?.invoke(first && second) }
+      }, 90L)
+    }
+    return true
+  }
+
+  /**
+   * Recorded drag: [points] is the full finger path (device px) and
+   * [durationMs] the REAL time the finger was down (up to 10 s), so a
+   * slow Blender drag stays slow. [holdStartMs] keeps the finger still
+   * at the start point first (Add Cube wants press, then move), and
+   * [holdEndMs] keeps it still before lifting (confirm placement).
+   * Linear path timing: no ease-out fling.
+   */
+  fun performDrag(
+    points: List<Pair<Float, Float>>,
+    durationMs: Long,
+    holdStartMs: Long = 0L,
+    holdEndMs: Long = 0L,
+    onDone: ((Boolean) -> Unit)? = null,
+  ): Boolean {
+    if (points.isEmpty()) { onDone?.invoke(false); return false }
+    val moveDur = durationMs.coerceIn(80L, 10_000L)
+    val holdStart = holdStartMs.coerceIn(0L, 5_000L)
+    val holdEnd = holdEndMs.coerceIn(0L, 5_000L)
+    val path = Path().apply {
+      moveTo(points[0].first.coerceAtLeast(0f),
+        points[0].second.coerceAtLeast(0f))
+      for (i in 1 until points.size) {
+        lineTo(points[i].first.coerceAtLeast(0f),
+          points[i].second.coerceAtLeast(0f))
+      }
+      if (points.size == 1) {
+        // Pure hold: nudge 1px so the path has length.
+        lineTo(points[0].first.coerceAtLeast(0f) + 1f,
+          points[0].second.coerceAtLeast(0f))
+      }
+    }
+    val total = holdStart + moveDur + holdEnd
+    if ((holdStart > 0L || holdEnd > 0L) &&
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      // Chain: hold segment (willContinue) -> move -> hold-end, so the
+      // finger never lifts between press, drag and release.
+      val first = points[0]
+      val last = points[points.size - 1]
+      val holdPath = Path().apply {
+        moveTo(first.first.coerceAtLeast(0f), first.second.coerceAtLeast(0f))
+        lineTo(first.first.coerceAtLeast(0f) + 1f,
+          first.second.coerceAtLeast(0f))
+      }
+      var stroke = GestureDescription.StrokeDescription(
+        holdPath, 0L, maxOf(holdStart, 60L), true)
+      val segments = mutableListOf<Pair<GestureDescription.StrokeDescription, Long>>()
+      segments.add(stroke to maxOf(holdStart, 60L))
+      stroke = stroke.continueStroke(path, 0L, moveDur, holdEnd > 0L)
+      segments.add(stroke to moveDur)
+      if (holdEnd > 0L) {
+        val endPath = Path().apply {
+          moveTo(last.first.coerceAtLeast(0f), last.second.coerceAtLeast(0f))
+          lineTo(last.first.coerceAtLeast(0f) + 1f,
+            last.second.coerceAtLeast(0f))
+        }
+        stroke = stroke.continueStroke(endPath, 0L, holdEnd, false)
+        segments.add(stroke to holdEnd)
+      }
+      dispatchStrokeChain(segments, 0, onDone)
+      return true
+    }
+    val stroke = GestureDescription.StrokeDescription(path, 0L, total)
+    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    dispatchGestureTimed(gesture, total + 3_000L, onDone)
+    return true
+  }
+
+  /** Dispatch continued-stroke segments one after another; each next
+   * segment goes out the moment the previous completes so Android
+   * keeps the same finger down across the chain. */
+  private fun dispatchStrokeChain(
+    segments: List<Pair<GestureDescription.StrokeDescription, Long>>,
+    index: Int,
+    onDone: ((Boolean) -> Unit)?,
+  ) {
+    if (index >= segments.size) { onDone?.invoke(true); return }
+    val (stroke, dur) = segments[index]
+    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    val isLast = index == segments.size - 1
+    dispatchGestureTimed(gesture, dur + 3_000L) { ok ->
+      if (!ok) {
+        if (isLast) onDone?.invoke(false)
+        else dispatchStrokeChain(segments, index + 1, onDone)
+      } else if (isLast) {
+        onDone?.invoke(true)
+      } else {
+        dispatchStrokeChain(segments, index + 1, onDone)
+      }
+    }
+  }
+
+  /**
+   * Two-finger pinch / pan / rotate in one gesture: two simultaneous
+   * strokes around ([cx],[cy]). Distance goes [startDist] -> [endDist]
+   * (zoom), centre moves by ([panDx],[panDy]) and the finger axis
+   * rotates by [rotateDeg]. Blender viewport: pinch = zoom,
+   * two-finger drag = pan, twist = rotate.
+   */
+  fun performPinch(
+    cx: Float, cy: Float,
+    startDist: Float, endDist: Float,
+    panDx: Float = 0f, panDy: Float = 0f,
+    rotateDeg: Float = 0f,
+    durationMs: Long = 600L,
+    onDone: ((Boolean) -> Unit)? = null,
+  ): Boolean {
+    val dur = durationMs.coerceIn(150L, 5_000L)
+    val steps = 16
+    val pathA = Path(); val pathB = Path()
+    for (i in 0..steps) {
+      val t = i.toFloat() / steps
+      val dist = (startDist + (endDist - startDist) * t) / 2f
+      val ang = Math.toRadians((rotateDeg * t).toDouble())
+      val ox = (kotlin.math.cos(ang) * dist).toFloat()
+      val oy = (kotlin.math.sin(ang) * dist).toFloat()
+      val ccx = cx + panDx * t; val ccy = cy + panDy * t
+      val ax = (ccx - ox).coerceAtLeast(0f); val ay = (ccy - oy).coerceAtLeast(0f)
+      val bx = (ccx + ox).coerceAtLeast(0f); val by = (ccy + oy).coerceAtLeast(0f)
+      if (i == 0) { pathA.moveTo(ax, ay); pathB.moveTo(bx, by) }
+      else { pathA.lineTo(ax, ay); pathB.lineTo(bx, by) }
+    }
+    val gesture = GestureDescription.Builder()
+      .addStroke(GestureDescription.StrokeDescription(pathA, 0L, dur))
+      .addStroke(GestureDescription.StrokeDescription(pathB, 0L, dur))
+      .build()
+    dispatchGestureTimed(gesture, dur + 3_000L, onDone)
+    return true
+  }
+
+  // ---- Live streamed finger -------------------------------------------
+  // Viewer sends touch down/move/up as the mouse moves; segments are
+  // chained with continueStroke so Blender sees ONE held finger that
+  // follows in near real time, including holding still mid-drag
+  // (keepalive hold segments) and lifting exactly on release.
+
+  private class TouchSession(
+    var lastStroke: GestureDescription.StrokeDescription?,
+    var lastX: Float, var lastY: Float,
+  ) {
+    val pending = ArrayDeque<Pair<Float, Float>>()
+    var inFlight = false
+    var ended = false
+    var failed = false
+    var onDone: ((Boolean) -> Unit)? = null
+    var lastFlushAt = 0L
+  }
+
+  private var touchSession: TouchSession? = null
+
+  fun touchDown(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      onDone?.invoke(false); return false
+    }
+    // A stale session (viewer crashed mid-drag) must not wedge input.
+    touchSession?.let { endTouchSession(it, force = true) }
+    val sx = x.coerceAtLeast(0f); val sy = y.coerceAtLeast(0f)
+    val session = TouchSession(null, sx, sy)
+    session.onDone = onDone
+    touchSession = session
+    val path = Path().apply { moveTo(sx, sy); lineTo(sx + 1f, sy) }
+    val stroke = GestureDescription.StrokeDescription(path, 0L, 160L, true)
+    session.lastStroke = stroke
+    session.inFlight = true
+    session.lastFlushAt = android.os.SystemClock.elapsedRealtime()
+    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    dispatchGestureTimed(gesture, 3_000L) { ok ->
+      session.inFlight = false
+      if (!ok) session.failed = true
+      flushTouch(session)
+      scheduleTouchKeepalive(session)
+    }
+    return true
+  }
+
+  fun touchMove(x: Float, y: Float): Boolean {
+    val session = touchSession ?: return false
+    if (session.ended) return false
+    session.pending.addLast(
+      x.coerceAtLeast(0f) to y.coerceAtLeast(0f))
+    // Cap backlog: if the network bursts, keep the newest points only;
+    // the finger path stays smooth enough for Blender.
+    while (session.pending.size > 60) session.pending.removeFirst()
+    flushTouch(session)
+    return true
+  }
+
+  fun touchUp(x: Float, y: Float, onDone: ((Boolean) -> Unit)? = null): Boolean {
+    val session = touchSession ?: run { onDone?.invoke(false); return false }
+    session.pending.addLast(
+      x.coerceAtLeast(0f) to y.coerceAtLeast(0f))
+    session.ended = true
+    if (onDone != null) {
+      val prev = session.onDone
+      session.onDone = { ok -> prev?.invoke(ok); onDone(ok) }
+    }
+    flushTouch(session)
+    return true
+  }
+
+  /** Cancel any live finger (takeover / disconnect): lift it now. */
+  fun cancelTouch() {
+    touchSession?.let { endTouchSession(it, force = true) }
+  }
+
+  private fun endTouchSession(session: TouchSession, force: Boolean) {
+    if (touchSession === session) touchSession = null
+    if (!force) return
+    session.ended = true
+    session.pending.clear()
+    flushTouch(session)
+  }
+
+  private fun scheduleTouchKeepalive(session: TouchSession) {
+    mainHandler.postDelayed({
+      if (touchSession !== session || session.ended) return@postDelayed
+      val idle = android.os.SystemClock.elapsedRealtime() - session.lastFlushAt
+      if (!session.inFlight && session.pending.isEmpty() && idle >= 140L) {
+        // Hold still: tiny segment keeps the finger down while the
+        // viewer mouse is not moving (Blender drag pause / long press).
+        session.pending.addLast(session.lastX to session.lastY)
+        flushTouch(session)
+      }
+      scheduleTouchKeepalive(session)
+    }, 160L)
+  }
+
+  // continueStroke is API 26+; touchDown() already refuses below that.
+  @android.annotation.SuppressLint("NewApi")
+  private fun flushTouch(session: TouchSession) {
+    if (session.inFlight) return
+    val prevStroke = session.lastStroke ?: return
+    if (session.pending.isEmpty()) {
+      if (session.ended) {
+        // Final lift segment at the resting point.
+        val path = Path().apply {
+          moveTo(session.lastX, session.lastY)
+          lineTo(session.lastX + 1f, session.lastY)
+        }
+        val stroke = prevStroke.continueStroke(path, 0L, 60L, false)
+        session.lastStroke = stroke
+        session.inFlight = true
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGestureTimed(gesture, 3_000L) { ok ->
+          session.inFlight = false
+          if (touchSession === session) touchSession = null
+          session.onDone?.invoke(ok && !session.failed)
+        }
+      }
+      return
+    }
+    val points = mutableListOf<Pair<Float, Float>>()
+    while (session.pending.isNotEmpty()) points.add(session.pending.removeFirst())
+    val path = Path().apply {
+      moveTo(session.lastX, session.lastY)
+      for (p in points) lineTo(p.first, p.second)
+    }
+    val now = android.os.SystemClock.elapsedRealtime()
+    val elapsed = (now - session.lastFlushAt).coerceIn(50L, 450L)
+    session.lastFlushAt = now
+    val last = points[points.size - 1]
+    session.lastX = last.first; session.lastY = last.second
+    val willContinue = !session.ended
+    val stroke = prevStroke.continueStroke(path, 0L, elapsed, willContinue)
+    session.lastStroke = stroke
+    session.inFlight = true
+    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+    dispatchGestureTimed(gesture, elapsed + 3_000L) { ok ->
+      session.inFlight = false
+      if (!ok) session.failed = true
+      if (session.ended && session.pending.isEmpty()) {
+        if (touchSession === session) touchSession = null
+        session.onDone?.invoke(ok && !session.failed)
+      } else {
+        flushTouch(session)
+      }
+    }
   }
 
   companion object {

@@ -32,7 +32,9 @@ AUDIO_QUEUE_MAX = 8
 CONTROL_LOG_MAX = 50
 BLOCKED_NOTICE_INTERVAL = 1.0  # seconds, per viewer
 COMMAND_TTL_MS = 3000  # tap/text/batch older than this never execute
-COMMAND_TYPES = ("tap", "swipe", "key", "text", "batch")
+COMMAND_TYPES = ("tap", "swipe", "key", "text", "batch",
+                 "drag", "longpress", "doubletap", "pinch",
+                 "touch", "ime_key", "ime_text")
 
 
 def _now_ms():
@@ -407,6 +409,19 @@ VIEWER_HTML = """<!DOCTYPE html>
       animation: rip .4s ease-out forwards;
     }
     @keyframes rip { to { transform: translate(-50%,-50%) scale(2.1); opacity: 0; } }
+    .blender-bar { flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; }
+    .blender-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .blender-row button {
+      flex: 1 1 auto; min-width: 44px; height: 42px; padding: 0 8px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; color: var(--text); font-size: 13px;
+      font-weight: 700; cursor: pointer;
+    }
+    .blender-row button:active { background: var(--accent-soft); border-color: var(--accent); }
+    .blender-row button.on {
+      background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
+    }
+    .blender-row.keys button { min-width: 38px; font-family: monospace; }
   </style>
 </head>
 <body>
@@ -444,6 +459,45 @@ VIEWER_HTML = """<!DOCTYPE html>
       <button type="submit" title="Exact coordinates पर तुरंत tap">👆 Command Tap</button>
       <button type="button" id="sharpBtn" title="कुछ सेकंड साफ़ frame">🔍 Sharp</button>
     </form>
+    <div class="blender-bar" id="blenderBar">
+      <div class="blender-row">
+        <button type="button" id="dragModeBtn" title="Blender: ungli dabakar kheenchna (live drag)">🖱 Drag: Band</button>
+        <button type="button" id="zoomInBtn" title="Do ungli pinch — zoom bada">🔍+ Zoom</button>
+        <button type="button" id="zoomOutBtn" title="Do ungli pinch — zoom chhota">🔍− Zoom</button>
+        <button type="button" id="longPressBtn" title="Agla tap long-press hoga (dabaye rakho)">👇 Long Press</button>
+        <button type="button" id="doubleTapBtn" title="Agla tap double-tap hoga">👆👆 Double</button>
+      </div>
+      <div class="blender-row keys" id="keyPad">
+        <button type="button" data-mod="ctrl">Ctrl</button>
+        <button type="button" data-mod="shift">Shift</button>
+        <button type="button" data-mod="alt">Alt</button>
+        <button type="button" data-bkey="g">G</button>
+        <button type="button" data-bkey="r">R</button>
+        <button type="button" data-bkey="s">S</button>
+        <button type="button" data-bkey="x">X</button>
+        <button type="button" data-bkey="y">Y</button>
+        <button type="button" data-bkey="z">Z</button>
+        <button type="button" data-bkey="e">E</button>
+        <button type="button" data-bkey="tab">Tab</button>
+        <button type="button" data-bkey="esc">Esc</button>
+        <button type="button" data-bkey="enter">Enter</button>
+        <button type="button" data-bkey="backspace">⌫</button>
+      </div>
+      <div class="blender-row keys" id="numPad">
+        <button type="button" data-bkey="1">1</button>
+        <button type="button" data-bkey="2">2</button>
+        <button type="button" data-bkey="3">3</button>
+        <button type="button" data-bkey="4">4</button>
+        <button type="button" data-bkey="5">5</button>
+        <button type="button" data-bkey="6">6</button>
+        <button type="button" data-bkey="7">7</button>
+        <button type="button" data-bkey="8">8</button>
+        <button type="button" data-bkey="9">9</button>
+        <button type="button" data-bkey="0">0</button>
+        <button type="button" data-bkey="dot">.</button>
+        <button type="button" data-bkey="minus">−</button>
+      </div>
+    </div>
     <nav class="nav">
       <button type="button" data-key="back">◀ Back</button>
       <button type="button" data-key="home">● Home</button>
@@ -660,7 +714,7 @@ VIEWER_HTML = """<!DOCTYPE html>
     function sendCmd(obj) {
       const sock = (cws && cws.readyState === WebSocket.OPEN) ? cws : ws;
       if (!sock || sock.readyState !== WebSocket.OPEN) return null;
-      if (["tap","swipe","key","text","batch"].includes(obj.type)) {
+      if (["tap","swipe","key","text","batch","drag","longpress","doubletap","pinch","touch","ime_key","ime_text"].includes(obj.type)) {
         // Every command carries an id + expiry: relay acks at once, phone
         // acks on execution, and anything older than 3s is dropped instead
         // of landing late on a changed screen. No need to tap twice.
@@ -668,8 +722,13 @@ VIEWER_HTML = """<!DOCTYPE html>
         obj.sent_at = Date.now();
         // Short TTL for gestures: a tap/swipe that cannot land within
         // 1.5s is stale and must be cancelled, not land on a new screen.
+        // Drag/pinch/long-press carry their real duration: TTL must
+        // cover the whole gesture or the relay would cancel it midway.
         obj.ttl_ms = obj.type === "batch" ? 10000
-          : obj.type === "text" ? 3000 : 1500;
+          : obj.type === "text" ? 3000
+          : ["drag","pinch","longpress"].includes(obj.type)
+            ? Math.min(15000, (obj.duration || 800) + 6000)
+          : obj.type === "touch" ? 6000 : 1500;
         obj.expires_at = obj.sent_at + obj.ttl_ms;
         pendingCmds.set(obj.id, obj.type);
         showAck(obj.id, "queued");
@@ -958,8 +1017,8 @@ VIEWER_HTML = """<!DOCTYPE html>
     function toDevice(cx, cy) {
       const r = canvas.getBoundingClientRect();
       return {
-        x: Math.round(Math.max(0, Math.min(1, (cx - r.left) / Math.max(1, r.width))) * devW),
-        y: Math.round(Math.max(0, Math.min(1, (cy - r.top) / Math.max(1, r.height))) * devH),
+        x: Math.round(Math.max(0, Math.min(1, (cx - r.left) / Math.max(1, r.width))) * (devW - 1)),
+        y: Math.round(Math.max(0, Math.min(1, (cy - r.top) / Math.max(1, r.height))) * (devH - 1)),
       };
     }
     function ripple(cx, cy) {
@@ -972,36 +1031,181 @@ VIEWER_HTML = """<!DOCTYPE html>
       el.addEventListener("animationend", () => el.remove());
     }
 
-    // Decide tap vs swipe BEFORE sending anything: the old pointerdown
-    // tap fired after 90ms, so any real drag first clicked the app under
-    // the finger and the swipe landed on the wrong screen (drawer never
-    // opened). Now pointerup sends exactly one: swipe if dragged, else tap.
+    // ---- Pointer: tap / swipe / LIVE DRAG / pinch --------------------
+    // Normal mode: pointerup sends exactly one tap or swipe (old,
+    // proven behaviour for browsing). Blender Drag mode: the finger is
+    // streamed live — touch down on press, touch move while moving,
+    // touch up on release — so Blender sees one held finger that can
+    // drag slowly, pause mid-drag (long press) and lift on release.
+    // Two pointers at once = pinch/pan/rotate, sent as one two-finger
+    // gesture on release with the real start/end geometry.
+    let dragMode = false;
+    let armLongPress = false;
+    let armDoubleTap = false;
+    const activePointers = new Map(); // pointerId -> {cx, cy, x, y}
+    let pinchStart = null;
+    let lastMoveSentAt = 0;
+    let lastMovePt = null;
+
+    function pinchGeometry() {
+      const pts = [...activePointers.values()];
+      if (pts.length < 2) return null;
+      const [a, b] = pts;
+      return {
+        cx: Math.round((a.x + b.x) / 2), cy: Math.round((a.y + b.y) / 2),
+        dist: Math.hypot(a.x - b.x, a.y - b.y),
+        angle: Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI,
+      };
+    }
+
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       const pt = toDevice(e.clientX, e.clientY);
-      startPt = { x: pt.x, y: pt.y, cx: e.clientX, cy: e.clientY, t: performance.now() };
+      activePointers.set(e.pointerId,
+        { cx: e.clientX, cy: e.clientY, x: pt.x, y: pt.y });
       ripple(e.clientX, e.clientY);
+      if (activePointers.size === 2) {
+        // Second finger: cancel any live single-finger drag cleanly,
+        // then track pinch geometry from here.
+        if (dragMode && startPt) {
+          sendCmd({ type: "touch", phase: "up", x: startPt.x, y: startPt.y });
+          startPt = null;
+        }
+        pinchStart = { ...pinchGeometry(), t: performance.now() };
+        return;
+      }
+      startPt = { x: pt.x, y: pt.y, cx: e.clientX, cy: e.clientY, t: performance.now() };
+      if (dragMode) {
+        lastMovePt = pt; lastMoveSentAt = performance.now();
+        sendCmd({ type: "touch", phase: "down", x: pt.x, y: pt.y });
+      }
     });
-    canvas.addEventListener("pointerup", (e) => {
+    canvas.addEventListener("pointermove", (e) => {
+      const rec = activePointers.get(e.pointerId);
+      if (!rec) return;
+      const pt = toDevice(e.clientX, e.clientY);
+      rec.cx = e.clientX; rec.cy = e.clientY; rec.x = pt.x; rec.y = pt.y;
+      if (activePointers.size >= 2 || !dragMode || !startPt) return;
+      const now = performance.now();
+      // Stream at most every 30 ms and only on real movement; the
+      // phone chains segments, so this stays one held finger.
+      if (now - lastMoveSentAt < 30) return;
+      if (lastMovePt && Math.hypot(pt.x - lastMovePt.x, pt.y - lastMovePt.y) < 2) return;
+      lastMoveSentAt = now; lastMovePt = pt;
+      sendCmd({ type: "touch", phase: "move", x: pt.x, y: pt.y });
+    });
+    function pointerEnd(e, cancelled) {
+      const wasPinch = activePointers.size >= 2 && pinchStart;
+      const pinchEnd = wasPinch ? pinchGeometry() : null;
+      activePointers.delete(e.pointerId);
+      if (wasPinch) {
+        if (activePointers.size <= 1) {
+          const end = pinchEnd || pinchStart;
+          sendCmd({
+            type: "pinch",
+            cx: pinchStart.cx, cy: pinchStart.cy,
+            start_dist: Math.round(pinchStart.dist),
+            end_dist: Math.round(end.dist),
+            pan_dx: end.cx - pinchStart.cx, pan_dy: end.cy - pinchStart.cy,
+            rotate_deg: Math.round(end.angle - pinchStart.angle),
+            duration: Math.max(200, Math.min(3000,
+              Math.round(performance.now() - pinchStart.t))),
+          });
+          pinchStart = null;
+          startPt = null;
+        }
+        return;
+      }
       if (!startPt) return;
       const dist = Math.hypot(e.clientX - startPt.cx, e.clientY - startPt.cy);
       const end = toDevice(e.clientX, e.clientY);
-      if (dist > 12) {
-        sendCmd({
-          type: "swipe",
-          x1: startPt.x, y1: startPt.y, x2: end.x, y2: end.y,
-          // Fast fling (drawer/scroll needs velocity, not a slow drag).
-          duration: Math.max(180, Math.min(450, Math.round(performance.now() - startPt.t)))
-        });
+      const heldMs = Math.round(performance.now() - startPt.t);
+      if (dragMode) {
+        sendCmd({ type: "touch", phase: "up", x: end.x, y: end.y });
+      } else if (cancelled) {
+        // nothing
+      } else if (armLongPress) {
+        armLongPress = false; renderBlenderButtons();
+        sendCmd({ type: "longpress", x: startPt.x, y: startPt.y, duration: 900 });
+      } else if (armDoubleTap) {
+        armDoubleTap = false; renderBlenderButtons();
+        sendCmd({ type: "doubletap", x: startPt.x, y: startPt.y });
+      } else if (dist > 8) {
+        // A slow, long drag is a DRAG (Blender), not a fling: replay
+        // the real path time. Fast short movement stays a swipe.
+        if (heldMs > 550) {
+          sendCmd({
+            type: "drag",
+            points: [[startPt.x, startPt.y], [end.x, end.y]],
+            duration: Math.min(10000, heldMs),
+            hold_start_ms: 250,
+          });
+        } else {
+          sendCmd({
+            type: "swipe",
+            x1: startPt.x, y1: startPt.y, x2: end.x, y2: end.y,
+            duration: Math.max(180, Math.min(450, heldMs)),
+          });
+        }
+      } else if (heldMs > 550) {
+        sendCmd({ type: "longpress", x: startPt.x, y: startPt.y,
+          duration: Math.min(10000, heldMs) });
       } else {
-        sendCmd({ type: "tap", x: end.x, y: end.y, instant: true });
+        // Tap where the finger went DOWN (aim point), not where it
+        // drifted on release — small Blender buttons need this.
+        sendCmd({ type: "tap", x: startPt.x, y: startPt.y, instant: true });
       }
       ripple(e.clientX, e.clientY);
       startPt = null;
-    });
-    canvas.addEventListener("pointercancel", () => { startPt = null; });
+    }
+    canvas.addEventListener("pointerup", (e) => pointerEnd(e, false));
+    canvas.addEventListener("pointercancel", (e) => pointerEnd(e, true));
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // ---- Blender panel buttons ---------------------------------------
+    const dragModeBtn = document.getElementById("dragModeBtn");
+    const longPressBtn = document.getElementById("longPressBtn");
+    const doubleTapBtn = document.getElementById("doubleTapBtn");
+    const activeMods = new Set();
+    function renderBlenderButtons() {
+      dragModeBtn.textContent = dragMode ? "🖱 Drag: Chalu" : "🖱 Drag: Band";
+      dragModeBtn.classList.toggle("on", dragMode);
+      longPressBtn.classList.toggle("on", armLongPress);
+      doubleTapBtn.classList.toggle("on", armDoubleTap);
+      document.querySelectorAll("[data-mod]").forEach((b) =>
+        b.classList.toggle("on", activeMods.has(b.dataset.mod)));
+    }
+    dragModeBtn.addEventListener("click", () => {
+      dragMode = !dragMode; renderBlenderButtons();
+    });
+    longPressBtn.addEventListener("click", () => {
+      armLongPress = !armLongPress; armDoubleTap = false; renderBlenderButtons();
+    });
+    doubleTapBtn.addEventListener("click", () => {
+      armDoubleTap = !armDoubleTap; armLongPress = false; renderBlenderButtons();
+    });
+    document.getElementById("zoomInBtn").addEventListener("click", () =>
+      sendCmd({ type: "pinch", cx: Math.round(devW / 2), cy: Math.round(devH / 2),
+        start_dist: 220, end_dist: 440, duration: 650 }));
+    document.getElementById("zoomOutBtn").addEventListener("click", () =>
+      sendCmd({ type: "pinch", cx: Math.round(devW / 2), cy: Math.round(devH / 2),
+        start_dist: 440, end_dist: 220, duration: 650 }));
+    document.querySelectorAll("[data-mod]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.dataset.mod;
+        if (activeMods.has(m)) activeMods.delete(m); else activeMods.add(m);
+        renderBlenderButtons();
+      });
+    });
+    document.querySelectorAll("[data-bkey]").forEach((btn) => {
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        sendCmd({ type: "ime_key", key: btn.dataset.bkey,
+          mods: [...activeMods].join(",") });
+      });
+    });
+    renderBlenderButtons();
 
     // Nav keys fire on pointerdown too, not on click release.
     document.querySelectorAll("[data-key]").forEach((btn) => {
@@ -1042,6 +1246,26 @@ VIEWER_HTML = """<!DOCTYPE html>
     window.tcText = (text, mode = "insert") => sendCmd({ type: "text", text: String(text), mode, delay_ms: 0 });
     window.tcKey = (action) => sendCmd({ type: "key", action });
     window.tcWake = () => sendCmd({ type: "key", action: "wake" });
+    // Blender API: recorded drag (real duration + holds), live touch,
+    // long press, double tap, pinch, IME keys.
+    // tcDrag([[x,y],...], durationMs, holdStartMs, holdEndMs)
+    window.tcDrag = (points, duration = 1000, holdStart = 0, holdEnd = 0) =>
+      sendCmd({ type: "drag",
+        points: points.map((p) => [Math.round(p[0]), Math.round(p[1])]),
+        duration: Math.max(80, Math.min(10000, duration)),
+        hold_start_ms: holdStart, hold_end_ms: holdEnd });
+    window.tcTouch = (phase, x, y) =>
+      sendCmd({ type: "touch", phase, x: Math.round(x), y: Math.round(y) });
+    window.tcLongPress = (x, y, duration = 900) =>
+      sendCmd({ type: "longpress", x: Math.round(x), y: Math.round(y), duration });
+    window.tcDoubleTap = (x, y) =>
+      sendCmd({ type: "doubletap", x: Math.round(x), y: Math.round(y) });
+    window.tcPinch = (cx, cy, startDist, endDist, duration = 650) =>
+      sendCmd({ type: "pinch", cx: Math.round(cx), cy: Math.round(cy),
+        start_dist: startDist, end_dist: endDist, duration });
+    window.tcBlenderKey = (key, mods = "") =>
+      sendCmd({ type: "ime_key", key: String(key), mods });
+    window.tcImeText = (text) => sendCmd({ type: "ime_text", text: String(text) });
     // Batch: whole sequence in ONE command, phone executes back-to-back.
     // tcBatch([{type:"tap",x,y},{type:"text",text,mode:"replace"},{type:"wait",ms:300}])
     window.tcBatch = (actions) => sendCmd({ type: "batch", actions });
